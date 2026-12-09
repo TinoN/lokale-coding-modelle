@@ -14,6 +14,18 @@ Wir haben im Dezember 2026 drei Modelle auf einem Mac Studio gemessen, ihre Code
 - **Einordnung:** Lokale Modelle sind etwa da, wo Frontier-Modelle vor einem Jahr waren: Stück für Stück, als Ergänzung.
 - **Wichtigste Einstellungen:** Denkstufe `low` (sonst denkt Qwen bis zum Token-Limit), großzügige Timeouts, Kontext nicht zu groß und nicht zu klein, Prompts auf Englisch, kein Agenten-Organisator wie [firstmate](https://github.com/kunchenguid/firstmate) drumherum.
 
+## TL;DR (English)
+
+- **Best model:** `qwen4:35b-a3b` (MoE, about 3B active parameters) in Ollama on a Mac Studio M1 Max with 64 GB.
+  Prompt processing about 480 tokens/s, generation about 38 tokens/s, 7 of 8 coding tasks solved.
+- **Small, well-defined tasks:** good. A function, a bug fix, tests or a clearly specified refactor usually take a few minutes.
+- **Building something larger autonomously:** not possible.
+  Overnight it produced only a skeleton instead of an app prototype; the model does not notice what is missing.
+  Given a concrete list of gaps, it then worked through them quickly and honestly.
+- **Verdict:** Local models are roughly where frontier models were a year ago: piece by piece, as a complement.
+- **Key settings:** reasoning effort `low` (otherwise Qwen thinks until the token limit), generous timeouts, a context window neither too large nor too small, prompts in English, and no agent orchestrator such as [firstmate](https://github.com/kunchenguid/firstmate) on top.
+  Setup commands and the reasoning behind each setting are in the German sections below.
+
 ## Schnellstart: so haben wir es eingerichtet
 
 Getestet auf macOS mit Apple Silicon und 64 GB.
