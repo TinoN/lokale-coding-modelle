@@ -124,8 +124,7 @@ Alles in [`qualitaet/`](qualitaet/), Aufruf siehe unten.
 Alle Modelle liefen mit Denkstufe `low` und höchstens 40.000 Tokens pro Antwort.
 Jede Aufgabe lief nur einmal; kleine Unterschiede sind nicht aussagekräftig.
 
-**Denkstufe:** Mit der Standardstufe verbrauchte Qwen das ganze Token-Limit fürs Denken und lieferte keinen Code.
-`medium` war bei den beiden schwersten Aufgaben nicht besser, nur langsamer:
+**Denkstufe:** Mit der Standardstufe lieferte Qwen keinen Code; `medium` war bei den beiden schwersten Aufgaben nicht besser, nur langsamer:
 
 | Aufgabe | `low` | `medium` |
 | --- | --- | --- |
@@ -146,7 +145,7 @@ Zum Vergleich gibt es eine Fassung derselben App, die ein Frontier-Modell gebaut
 - Warum es stehen blieb:
   - Fünf Anfragen brachen nach genau 5 Minuten ab, dem Standard-Timeout von Pi.
   - Das Modell dachte 16 Minuten lang, erreichte das Token-Limit ohne Antwort, und danach weckte es nichts mehr.
-  - firstmate startete keine Worker; der Supervisor schrieb den Code selbst und verbrauchte später Antworten mit Verwaltung.
+  - firstmate half nicht, siehe unten.
   - Der Verlauf wuchs auf 155.000 Tokens; jede Anfrage ohne Cache brauchte Minuten zum Einlesen.
 
 ### Zweiter Lauf: mit Liste der Lücken
@@ -177,26 +176,20 @@ Lokal kosten Tokens kein Geld, aber Zeit, Kontext und Aufmerksamkeit des Modells
   Mit 64k Kontext fasste Pi deshalb alle 3 bis 4 Minuten zusammen.
 - **Fokus:** Das Modell verlor sich in der Verwaltung (Abwesenheitsmodus, Backlog, Wake-Queue).
   Statt Worker zu starten, programmierte der Supervisor selbst.
-- **Vergleich:** Dasselbe Modell arbeitete ohne firstmate, direkt in Pi mit einem kleinen englischen Auftrag, in 4 Minuten zielstrebig und sauber.
-  Ganz fair ist der Vergleich nicht, der Auftrag war auch kleiner.
+- **Vergleich:** Ohne firstmate arbeitete dasselbe Modell deutlich zielstrebiger (dritter Lauf), allerdings an einem kleineren Auftrag.
 
 firstmate ist für Frontier-Modelle gebaut, die so viele Anweisungen verkraften und eine Crew wirklich steuern können.
 Unsere Empfehlung gilt also für lokale Modelle: den Agenten schlank halten, direkt im Projektordner starten und kleine, konkrete Aufträge geben.
 
 ## Gelernt: Einstellungen und Fallstricke
 
-**Modell**
-- Denkstufe `low` setzen. Qwen denkt sonst bis zum Token-Limit und liefert keinen Code.
-- Limit für Antworten etwa 40.000 Tokens; mit 16.000 kam oft gar nichts.
-- Prompts möglichst auf Englisch. Qwen dachte auch bei deutschen Prompts auf Englisch und mischte beim Schreiben Sprachen (ein chinesisches Zeichen, „Die Wohnung should …“).
-  Der einzige englische Auftrag war auch der zielstrebigste Lauf; er war allerdings auch der kleinste, ein sauberer Vergleich ist das nicht.
+Denkstufe, Token-Limit, Timeout und Keep-Alive stehen im Schnellstart; hier der Rest.
 
-**Ollama**
-- Ollama entlädt Modelle standardmäßig nach 5 Minuten; danach muss der ganze Verlauf ohne Cache neu eingelesen werden.
-  `OLLAMA_KEEP_ALIVE=2h` hilft (siehe Schnellstart).
+**Modell und Ollama**
+- Prompts möglichst auf Englisch. Qwen dachte auch bei deutschen Prompts auf Englisch und mischte beim Schreiben Sprachen (ein chinesisches Zeichen, „Die Wohnung should …“).
 - Ollama reserviert für `qwen4:35b-a3b` von sich aus 262.144 Tokens Kontext; mit `OLLAMA_KV_CACHE_TYPE=q8_0` passte das mit dem Modell in 64 GB.
 
-**Pi** (Einrichtung siehe Schnellstart)
+**Pi**
 - `contextWindow` bewusst wählen; Pi fasst den Verlauf erst kurz vor diesem Wert zusammen.
   262k: Der Verlauf wuchs auf 155.000 Tokens, Einlesen ohne Cache dauerte Minuten, Anfragen brachen ab.
   64k: Zusammenfassung alle 3 bis 4 Minuten, danach liest das Modell alle Dateien neu.
@@ -207,7 +200,6 @@ Unsere Empfehlung gilt also für lokale Modelle: den Agenten schlank halten, dir
   Bei unbeaufsichtigten Läufen deshalb regelmäßig nachsehen.
 
 **Arbeitsweise**
-- Kein Agenten-Organisator wie firstmate mit lokalem Modell (siehe Abschnitt oben).
 - Kleine, konkrete Aufträge mit Prüfkriterium („lass die Tests entscheiden“) und einer Abbruchregel („nach zwei Versuchen aufhören und berichten“).
 - Grüne Tests nicht ungeprüft glauben: Das Modell schrieb Tests, die bei fehlender Funktion still auswichen.
 
@@ -246,10 +238,9 @@ EXTRA='{"output_config":{"effort":"low"}}' MAXTOK=40000 \
 ```
 
 `NUR=5-csv` beschränkt den Lauf auf eine Aufgabe.
-`python3 qualitaet.py selbsttest` prüft, ob alle Referenzlösungen ihre Tests bestehen (8 Zeilen mit vollen Punkten); danach folgen absichtlich zwei Fehlerfälle, ein Syntaxfehler und ein von der Sandbox blockierter Schreibversuch.
+`python3 qualitaet.py selbsttest` prüft die Referenzlösungen (8 Zeilen mit vollen Punkten, danach zwei absichtliche Fehlerfälle).
 Folgefragen mit Prompt-Cache: `python3 messung/cache-test.py URL MODELL ENGINE AUSGABE.jsonl`.
-Ergebnisse landen in `qualitaet/ergebnis.jsonl`, die Antworten der Modelle in `qualitaet/antworten/`.
-Die mitgelieferten Antworten und Rohdaten stammen aus unseren Läufen.
+Ergebnisse landen in `qualitaet/ergebnis.jsonl`, die Antworten der Modelle in `qualitaet/antworten/`; dort liegen auch unsere Läufe.
 
 ## Grenzen
 
