@@ -12,7 +12,7 @@ Wir haben im Dezember 2026 drei Modelle auf einem Mac Studio gemessen, ihre Code
   Über Nacht entstand statt eines App-Prototyps nur ein Gerüst; das Modell erkennt nicht selbst, was fehlt.
   Mit einer konkreten Liste der Lücken arbeitete es danach zügig und ehrlich ab.
 - **Einordnung:** Lokale Modelle sind etwa da, wo Frontier-Modelle vor einem Jahr waren: Stück für Stück, als Ergänzung.
-- **Wichtigste Einstellungen:** Denkstufe `low` (sonst denkt Qwen bis zum Token-Limit), großzügige Timeouts, Kontext nicht zu groß und nicht zu klein, Prompts auf Englisch, kein Multi-Agent-Aufbau drumherum.
+- **Wichtigste Einstellungen:** Denkstufe `low` (sonst denkt Qwen bis zum Token-Limit), großzügige Timeouts, Kontext nicht zu groß und nicht zu klein, Prompts auf Englisch, kein Agenten-Organisator wie [firstmate](https://github.com/kunchenguid/firstmate) drumherum.
 
 ## Schnellstart: so haben wir es eingerichtet
 
@@ -164,6 +164,25 @@ Pi direkt im Projektordner, ein englischer Auftrag mit genauer Vorgabe.
 Nach 4 Minuten erledigt, nach zwei erfolglosen Versuchen wie verlangt gestoppt und ehrlich berichtet.
 Der deutlich zielstrebigste Lauf.
 
+## Agenten-Organisatoren wie firstmate: mit lokalen Modellen lieber nicht
+
+Im Praxistest lief Pi mit [firstmate](https://github.com/kunchenguid/firstmate).
+firstmate macht aus einem Coding-Agenten einen Supervisor, der eine Crew aus weiteren Agenten startet und überwacht.
+Mit einem lokalen Modell hat das eher geschadet.
+
+Lokal kosten Tokens kein Geld, aber Zeit, Kontext und Aufmerksamkeit des Modells:
+- **Zeit:** firstmate bringt etwa 20.000 Tokens Anweisungen mit.
+  Bei 480 Tokens/s sind das rund 40 Sekunden, jedes Mal wenn der Cache fehlt, also nach jeder Zusammenfassung und nach jedem Entladen des Modells.
+- **Kontext:** Die Grundlast belegt dauerhaft Platz.
+  Mit 64k Kontext fasste Pi deshalb alle 3 bis 4 Minuten zusammen.
+- **Fokus:** Das Modell verlor sich in der Verwaltung (Abwesenheitsmodus, Backlog, Wake-Queue).
+  Statt Worker zu starten, programmierte der Supervisor selbst.
+- **Vergleich:** Dasselbe Modell arbeitete ohne firstmate, direkt in Pi mit einem kleinen englischen Auftrag, in 4 Minuten zielstrebig und sauber.
+  Ganz fair ist der Vergleich nicht, der Auftrag war auch kleiner.
+
+firstmate ist für Frontier-Modelle gebaut, die so viele Anweisungen verkraften und eine Crew wirklich steuern können.
+Unsere Empfehlung gilt also für lokale Modelle: den Agenten schlank halten, direkt im Projektordner starten und kleine, konkrete Aufträge geben.
+
 ## Gelernt: Einstellungen und Fallstricke
 
 **Modell**
@@ -188,7 +207,7 @@ Der deutlich zielstrebigste Lauf.
   Bei unbeaufsichtigten Läufen deshalb regelmäßig nachsehen.
 
 **Arbeitsweise**
-- Kein Multi-Agent-Aufbau mit lokalem Modell: firstmate bringt etwa 20.000 Tokens Anweisungen mit, die das Modell bei jedem Neueinlesen verarbeiten muss, und es verlor sich in Verwaltung.
+- Kein Agenten-Organisator wie firstmate mit lokalem Modell (siehe Abschnitt oben).
 - Kleine, konkrete Aufträge mit Prüfkriterium („lass die Tests entscheiden“) und einer Abbruchregel („nach zwei Versuchen aufhören und berichten“).
 - Grüne Tests nicht ungeprüft glauben: Das Modell schrieb Tests, die bei fehlender Funktion still auswichen.
 
