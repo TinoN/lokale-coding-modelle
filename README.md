@@ -14,6 +14,72 @@ Wir haben im Dezember 2026 drei Modelle auf einem Mac Studio gemessen, ihre Code
 - **Einordnung:** Lokale Modelle sind etwa da, wo Frontier-Modelle vor einem Jahr waren: Stück für Stück, als Ergänzung.
 - **Wichtigste Einstellungen:** Denkstufe `low` (sonst denkt Qwen bis zum Token-Limit), großzügige Timeouts, Kontext nicht zu groß und nicht zu klein, Prompts auf Englisch, kein Multi-Agent-Aufbau drumherum.
 
+## Schnellstart: so haben wir es eingerichtet
+
+Getestet auf macOS mit Apple Silicon und 64 GB.
+Das Modell belegt geladen etwa 24 bis 27 GB.
+
+**1. Ollama und Modell**
+
+```sh
+brew install ollama            # mindestens 0.40.21, ältere Versionen kennen qwen4 nicht
+brew services start ollama
+ollama pull qwen4:35b-a3b      # 35 GB; bei uns lud Ollama nur mit 5-6 MB/s (etwa 1,5 h)
+```
+
+**2. Modell länger geladen halten**
+
+Ollama entlädt ein Modell nach 5 Minuten ohne Anfrage.
+Danach muss der ganze Verlauf ohne Cache neu eingelesen werden, bei langen Sitzungen dauert das Minuten.
+Wir halten es 2 Stunden geladen.
+Beim Homebrew-Dienst steht die Einstellung in dessen Launch-Agent:
+
+```sh
+P=~/Library/LaunchAgents/$(ls ~/Library/LaunchAgents | grep -i ollama)
+/usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:OLLAMA_KEEP_ALIVE string 2h" "$P"
+launchctl bootout gui/$(id -u) "$P"; launchctl bootstrap gui/$(id -u) "$P"
+# ohne Bildschirm, nur per SSH angemeldet: user/$(id -u) statt gui/$(id -u)
+ollama ps                      # nach einer Anfrage: UNTIL zeigt „2 hours from now“
+```
+
+Homebrew schreibt diese Datei bei `brew services restart` oder einem Update neu; danach erneut eintragen.
+Wer `ollama serve` selbst startet, setzt einfach `OLLAMA_KEEP_ALIVE=2h` in der Umgebung.
+
+**3. Pi als Coding-Agent**
+
+```sh
+npm install -g @earendil-works/pi-coding-agent     # nicht das veraltete @mariozechner/pi-coding-agent
+mkdir -p ~/.pi/agent
+cp pi-konfiguration/models.json pi-konfiguration/settings.json ~/.pi/agent/
+pi --list-models qwen                               # zeigt ollama  qwen4:35b-a3b  131.1K ...
+cd mein-projekt && pi
+```
+
+Was in den beiden Dateien steht und warum:
+
+| Einstellung | Wert | Warum |
+| --- | --- | --- |
+| `api` | `anthropic-messages` | Ollama spricht die Anthropic-Schnittstelle; so kommt die Denkstufe als `effort` an. |
+| `compat.forceAdaptiveThinking` | `true` | Pi schickt die Denkstufe dann als `output_config.effort`, so wie unsere Messskripte; ohne den Schalter haben wir nicht getestet. |
+| `defaultThinkingLevel` | `low` | Mit höheren Stufen denkt Qwen bis zum Token-Limit und liefert keinen Code. |
+| `maxTokens` | `40000` | Mit 16.000 brachen schwere Aufgaben ohne Code ab; gelöste Aufgaben brauchten bis zu 35.000 Tokens samt Denken. |
+| `contextWindow` | `131072` | Pi fasst den Verlauf erst kurz vor diesem Wert zusammen; siehe unten. |
+| `httpIdleTimeoutMs` | `1800000` (30 min) | Der Standard von 5 Minuten brach Anfragen mit langem Kontext ab. |
+
+**Alternative: Claude Code mit dem lokalen Modell**
+
+```sh
+ollama launch claude --model qwen4:35b-a3b
+# in der Sitzung: /effort low
+```
+
+Funktioniert, aber Claude Code bringt einen großen Systemprompt mit.
+Die erste Antwort kam nach etwa 36 Sekunden, bei Pi nach etwa 10.
+
+**Eigene Skripte gegen Ollama**
+
+Über `/v1/messages` die Denkstufe mitschicken: `"output_config": {"effort": "low"}` und `"max_tokens": 40000`.
+
 ## System
 
 - Mac Studio M1 Max, 64 GB, macOS 27.2, ohne Bildschirm, gesteuert per SSH.
@@ -104,30 +170,47 @@ Der deutlich zielstrebigste Lauf.
 - Denkstufe `low` setzen. Qwen denkt sonst bis zum Token-Limit und liefert keinen Code.
 - Limit für Antworten etwa 40.000 Tokens; mit 16.000 kam oft gar nichts.
 - Prompts möglichst auf Englisch. Qwen dachte auch bei deutschen Prompts auf Englisch und mischte beim Schreiben Sprachen (ein chinesisches Zeichen, „Die Wohnung should …“).
+  Der einzige englische Auftrag war auch der zielstrebigste Lauf; er war allerdings auch der kleinste, ein sauberer Vergleich ist das nicht.
 
 **Ollama**
 - Ollama entlädt Modelle standardmäßig nach 5 Minuten; danach muss der ganze Verlauf ohne Cache neu eingelesen werden.
-  `OLLAMA_KEEP_ALIVE=2h` hilft.
+  `OLLAMA_KEEP_ALIVE=2h` hilft (siehe Schnellstart).
+- Ollama reserviert für `qwen4:35b-a3b` von sich aus 262.144 Tokens Kontext; mit `OLLAMA_KV_CACHE_TYPE=q8_0` passte das mit dem Modell in 64 GB.
 
-**Pi** (Beispielkonfiguration in [`pi-konfiguration/`](pi-konfiguration/))
-- Paket `@earendil-works/pi-coding-agent`; das ältere `@mariozechner/pi-coding-agent` ist veraltet.
-- Ollama als Anbieter mit `api: anthropic-messages` und `compat.forceAdaptiveThinking: true`, damit die Denkstufe als `effort` ankommt.
-- `httpIdleTimeoutMs` hochsetzen (wir: 30 Minuten). Der Standard von 5 Minuten reicht bei langem Kontext nicht.
+**Pi** (Einrichtung siehe Schnellstart)
 - `contextWindow` bewusst wählen; Pi fasst den Verlauf erst kurz vor diesem Wert zusammen.
-  262k: Verlauf wuchs auf 155.000 Tokens, Einlesen ohne Cache dauerte Minuten.
-  64k: Zusammenfassung alle 3 bis 4 Minuten, danach liest das Modell alles neu.
+  262k: Der Verlauf wuchs auf 155.000 Tokens, Einlesen ohne Cache dauerte Minuten, Anfragen brachen ab.
+  64k: Zusammenfassung alle 3 bis 4 Minuten, danach liest das Modell alle Dateien neu.
   128k war ein brauchbarer Mittelweg.
-- `pi -p` im Hintergrund braucht `< /dev/null`, sonst wartet Pi still auf Eingaben.
+  Eine Änderung gilt in einer laufenden Sitzung erst, wenn man mit `/model` das Modell neu wählt.
+- `pi -p "Auftrag"` im Hintergrund oder in Skripten braucht `< /dev/null`, sonst wartet Pi still auf Eingaben und schickt nie eine Anfrage.
 - Hat das Modell das Token-Limit nur mit Denken verbraucht, endet der Lauf; nichts setzt ihn fort.
+  Bei unbeaufsichtigten Läufen deshalb regelmäßig nachsehen.
 
 **Arbeitsweise**
 - Kein Multi-Agent-Aufbau mit lokalem Modell: firstmate bringt etwa 20.000 Tokens Anweisungen mit, die das Modell bei jedem Neueinlesen verarbeiten muss, und es verlor sich in Verwaltung.
 - Kleine, konkrete Aufträge mit Prüfkriterium („lass die Tests entscheiden“) und einer Abbruchregel („nach zwei Versuchen aufhören und berichten“).
 - Grüne Tests nicht ungeprüft glauben: Das Modell schrieb Tests, die bei fehlender Funktion still auswichen.
 
+**Vorlage für einen Auftrag**, mit der das Modell am besten arbeitete (gekürzt):
+
+```text
+Project: this folder, <what it is>. Spec in <file>, status in <file>.
+Problem: <what is wrong, with the exact error message>.
+
+Task:
+1. <one concrete change, with file name and, if known, the API to use>
+2. Run <exact test command>. It must actually run and print <the number you want>.
+3. Run all tests and write the result honestly into <report file>.
+Do not change <what must stay>. Do not think long, let the tests decide.
+After two failed attempts, stop and write that into <report file>.
+```
+
 ## Selbst ausprobieren
 
-Geschwindigkeit (Ollama muss laufen):
+Voraussetzungen: macOS (die Skripte nutzen `sandbox-exec`, `vm_stat` und `memory_pressure`), Python 3, Node 26 (führt TypeScript ohne Übersetzung aus) und ein laufendes Ollama.
+
+Geschwindigkeit:
 
 ```sh
 cd messung
@@ -144,6 +227,8 @@ EXTRA='{"output_config":{"effort":"low"}}' MAXTOK=40000 \
 ```
 
 `NUR=5-csv` beschränkt den Lauf auf eine Aufgabe.
+`python3 qualitaet.py selbsttest` prüft, ob alle Referenzlösungen ihre Tests bestehen (8 Zeilen mit vollen Punkten); danach folgen absichtlich zwei Fehlerfälle, ein Syntaxfehler und ein von der Sandbox blockierter Schreibversuch.
+Folgefragen mit Prompt-Cache: `python3 messung/cache-test.py URL MODELL ENGINE AUSGABE.jsonl`.
 Ergebnisse landen in `qualitaet/ergebnis.jsonl`, die Antworten der Modelle in `qualitaet/antworten/`.
 Die mitgelieferten Antworten und Rohdaten stammen aus unseren Läufen.
 
