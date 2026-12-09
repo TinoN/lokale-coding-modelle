@@ -1,0 +1,17 @@
+import { t, gleich, wirft, los } from '../helfer.ts';
+import { berechne as f, FormelFehler } from './loesung.ts';
+const b = (s: string, v?: any) => f(s, v) + 0;
+const bei = (s: string, pos: number, v?: any) => wirft(() => f(s, v), e => { if (!(e instanceof FormelFehler)) return false; gleich(e.position, pos, `${s}: Position ${e.position}, erwartet ${pos}`); return true; });
+t('Grundrechenarten und Klammern', () => gleich([b('1+2*3'), b('(1+2)*3'), b('10-4-3'), b('16/4/2')], [7, 9, 3, 2]));
+t('Dezimalkomma und Punkt', () => gleich(b(' 1,5 + 1.5 '), 3));
+t('Potenz und Vorzeichen', () => gleich([b('-2^2'), b('2^-1'), b('2^3^2'), b('2*-3'), b('--2')], [-4, 0.5, 512, -6, 2]));
+t('Vergleiche mit niedrigstem Vorrang', () => gleich([b('1+1=2'), b('3<>3'), b('2*2>=5'), b('3>2>1'), b('1<=1')], [1, 0, 0, 0, 1]));
+t('Variablen mit Umlaut', () => gleich(b('größe_2*_x', { größe_2: 4, _x: 2 }), 8));
+t('min, max, runde', () => gleich([b('min(3;1;2)'), b('max(5)'), b('runde(2,5)'), b('runde(1,25;1)'), b('max(1;min(4;9))')], [1, 5, 3, 1.3, 4]));
+t('wenn wertet nur einen Zweig aus', () => gleich([b('wenn(x>0;10/x;0)', { x: 0 }), b('wenn(2;1;1/0)')], [0, 1]));
+t('Division durch 0', () => bei('1 + 4 / (2-2)', 6));
+t('unbekannte Namen', () => { bei('1+ foo', 3); bei('2*bar(1)', 2); bei('toString', 0, {}); });
+t('unerwartetes Zeichen', () => { bei('1 + * 2', 4); bei('2 $ 3', 2); bei('(1+2))', 5); bei('1 2', 2); });
+t('unerwartetes Ende', () => { bei('1+', 2); bei('(1+2', 4); bei('', 0); });
+t('min ohne Argument', () => bei('min()', 4));
+los();

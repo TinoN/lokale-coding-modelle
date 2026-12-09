@@ -1,0 +1,165 @@
+Let me think through this step by step.
+
+We need a single SELECT query for SQLite that returns one row per active therapist (even without appointments) with:
+- `name`
+- `termine`: count of appointments in 2026 with status 'stattgefunden'
+- `klienten`: count of distinct clients in those appointments
+- `umsatz_cent`: sum of non-cancelled invoices for those appointments
+- `bezahlt_cent`: sum of payments on those non-cancelled invoices
+- `offen_cent`: sum of open amounts per invoice (overpaid invoice = 0, doesn't offset others)
+
+The tricky parts:
+1. LEFT JOINs to keep therapists with no appointments
+2. Avoiding duplicates from multiple invoices per appointment and multiple payments per invoice
+3. `offen_cent` requires per-invoice calculation: `MAX(0, rechnung.betrag_cent - SUM(zahlung.betrag_cent))`
+
+Let me think about the join strategy:
+
+- `therapeut` LEFT JOIN `termin` (with conditions: year 2026, status='stattgefunden')
+- `termin` LEFT JOIN `rechnung` (non-cancelled)
+- `rechnung` LEFT JOIN `zahlung`
+
+The problem: if we join all at once, we get a cartesian product of rechnung × zahlung for each termin.
+
+For `termine` and `klienten`: we need COUNT(DISTINCT termin.id) and COUNT(DIST termin.klient_id)
+
+For `umsatz_cent`: We need sum of rechnung.betrag_cent, but each rechnung appears multiple times (once per zahlung). So we can't simply SUM(rechnung.betrag_cent) because of the duplication from zahlung join.
+
+For `bezahlt_cent`: SUM(zahlung.betrag_cent) - this is fine because each payment appears once per row in the joined result (since we join rechnung to zahlung, and each payment belongs to one rechnung).
+
+Wait, let me reconsider. The join structure:
+- therapeut → termin: one-to-many
+- termin → rechnung: one-to-many
+- rechnung → zahlung: one-to-many
+
+So the final joined row is: therapeut × termin × rechnung × zahlung
+
+For `bezahlt_cent`: each payment row appears exactly once in the join (because payment belongs to exactly one rechnung which belongs to exactly one termin). So SUM(zahlung.betrag_cent) works.
+
+For `umsatz_cent`: each rechnung appears multiple times (once per its payments). So SUM(rechnung.betrag_cent) would overcount. We need to use a trick.
+
+One approach: use a subquery/CTE for the payment sums per rechnung, then join that aggregated result.
+
+Let me think of a cleaner approach:
+
+```sql
+SELECT
+  t.name,
+  COUNT(DISTINCT te.id) AS termine,
+  COUNT(DISTINCT te.klient_id) AS klienten,
+  COALESCE(SUM(r.betrag_cent), 0) ... -- but this overcounts
+```
+
+Better approach: pre-aggregate payments per rechnung in a subquery.
+
+```sql
+SELECT
+  t.name,
+  COUNT(DISTINCT te.id) AS termine,
+  COUNT(DISTINCT te.klient_id) AS klienten,
+  COALESCE(SUM(r.betrag_cent), 0) AS umsatz_cent,
+  COALESCE(SUM(z_sum.betrag_cent), 0) AS bezahlt_cent,
+  COALESCE(SUM(MAX(0, r.betrag_cent - COALESCE(z_sum.betrag_cent, 0))), 0) AS offen_cent
+FROM therapeut t
+LEFT JOIN termin te ON te.therapeut_id = t.id
+  AND te.status = 'stattgefunden'
+  AND te.beginn >= '2026-01-01' AND te.beginn < '2027-01-01'
+LEFT JOIN rechnung r ON r.termin_id = te.id AND r.storniert = 0
+LEFT JOIN (
+  SELECT rechnung_id, SUM(betrag_cent) AS betrag_cent
+  FROM zahlung
+  GROUP BY rechnung_id
+) z_sum ON z_sum.rechnung_id = r.id
+WHERE t.aktiv = 1
+GROUP BY t.id, t.name
+ORDER BY offen_cent DESC, name ASC
+```
+
+Wait, but `umsatz_cent` still has a problem. If a rechnung has no zahlung, then z_sum.betrag_cent is NULL (from LEFT JOIN), and r.betrag_cent appears once. That's fine.
+
+If a rechnung has 2 zahlungen, then after the subquery aggregation, z_sum gives one row per rechnung, so r appears exactly once. 
+
+So the subquery approach solves the duplication problem for `umsatz_cent`.
+
+Now for `offen_cent`: per rechnung, it's `MAX(0, r.betrag_cent - z_sum.betrag_cent)`. We need to sum this across all rechnungen for a therapist.
+
+In SQLite, `MAX(0, expr)` works as a scalar max (two-argument version). Yes, in SQLite, `max(a, b)` with two arguments is the scalar max function.
+
+Let me also consider: if a therapist has appointments but no rechnungen, then r.betrag_cent is NULL, and SUM of NULLs = NULL. COALESCE handles that → 0.
+
+If a therapist has no appointments at all, COUNT(DISTINCT te.id) = 0, and all SUMs are 0. Good.
+
+Let me also double-check the date filter. The format is 'JJJJ-MM-TT HH:MM' (German for YYYY-MM-DD HH:MM). So comparing with string '2026-01-01' and '2027-01-01' works because the format is lexicographically ordered.
+
+Actually, I need to be careful: `beginn >= '2026-01-01'` — this would match '2026-01-01 00:00' and above. And `< '2027-01-01'` would match up to '2026-12-31 23:59'. That's correct for year 2026.
+
+Let me also reconsider: `COALESCE(SUM(MAX(0, r.betrag_cent - COALESCE(z_sum.betrag_cent, 0))), 0)`
+
+If r is NULL (no rechnung), then `r.betrag_cent - COALESCE(z_sum.betrag_cent, 0)` = NULL - 0 = NULL, MAX(0, NULL) = NULL in SQLite? Let me check...
+
+Actually in SQLite, `max(0, NULL)` — the two-argument max returns NULL if any argument is NULL? Let me verify... No, actually in SQLite, the scalar `max()` function returns NULL if any of its arguments are NULL. Wait, that's `max(a,b)` the aggregate... no, `max(a,b)` with multiple arguments is the scalar function.
+
+Actually, looking at SQLite docs: "max(X,Y,...) and min(X,Y,...) return an argument which is the largest or smallest respectively. If any argument is NULL, then NULL is returned."
+
+So `max(0, NULL)` returns NULL. That's a problem.
+
+I need: `COALESCE(MAX(0, r.betrag_cent - COALESCE(z_sum.betrag_cent, 0)), 0)` — but if r.betrag_cent is NULL, the inner expression is NULL, MAX(0, NULL) = NULL, then outer COALESCE gives 0. But we're summing these...
+
+Actually, let me think again. If r is NULL (LEFT JOIN produced no match), then:
+- `r.betrag_cent` is NULL
+- `z_sum.betrag_cent` is NULL (since r.id is NULL, the join condition fails)
+- `r.betrag_cent - COALESCE(z_sum.betrag_cent, 0)` = NULL - 0 = NULL
+- `max(0, NULL)` = NULL
+- `COALESCE(NULL, 0)` = 0
+
+So `COALESCE(MAX(0, r.betrag_cent - COALESCE(z_sum.betrag_cent, 0)), 0)` gives 0 for NULL rows. Good.
+
+But actually, SUM ignores NULLs, so if we just use `MAX(0, r.betrag_cent - COALESCE(z_sum.betrag_cent, 0))` and all rows are NULL, SUM returns NULL, and the outer COALESCE makes it 0. If some rows have values, those NULL rows are ignored by SUM. But we want them to contribute 0, which is the same as being ignored. So actually we could just do:
+
+`COALESCE(SUM(MAX(0, r.betrag_cent - COALESCE(z_sum.betrag_cent, 0))), 0)`
+
+The NULL rows don't affect SUM (they're skipped), and the non-NULL rows give the correct `max(0, diff)`. If all rows are NULL, SUM is NULL, COALESCE gives 0. 
+
+But wait — what about the case where r exists but z_sum doesn't (rechnung with no payments)? Then:
+- r.betrag_cent is a real number
+- z_sum.betrag_cent is NULL
+- r.betrag_cent - COALESCE(NULL, 0) = r.betrag_cent - 0 = r.betrag_cent (the full amount is open)
+- MAX(0, r.betrag_cent) = r.betrag_cent (assuming positive amounts)
+
+That's correct — an unpaid invoice has its full amount open.
+
+Now for `umsatz_cent`: `COALESCE(SUM(r.betrag_cent), 0)`. Since we pre-aggregated payments, each rechnung appears exactly once. If a therapist has no rechnungen, r.betrag_cent is NULL, SUM skips it, SUM of all NULLs = NULL, COALESCE → 0. Good.
+
+For `bezahlt_cent`: `COALESCE(SUM(z_sum.betrag_cent), 0)`. z_sum.betrag_cent is the pre-aggregated payment sum per rechnung. Each rechnung appears once. If no rechnung or no payment, it's NULL and gets skipped. Good.
+
+This looks correct! Let me also verify `termine` and `klienten`:
+- COUNT(DISTINCT te.id): counts distinct appointment IDs. Since the join might duplicate termin rows (once per rechnung), using DISTINCT is necessary. Good.
+- COUNT(DISTINCT te.klient_id): same reasoning. Good.
+
+The final query:
+
+```sql
+SELECT
+  t.name AS name,
+  COUNT(DISTINCT te.id) AS termine,
+  COUNT(DISTINCT te.klient_id) AS klienten,
+  COALESCE(SUM(r.betrag_cent), 0) AS umsatz_cent,
+  COALESCE(SUM(z_sum.betrag_cent), 0) AS bezahlt_cent,
+  COALESCE(SUM(MAX(0, r.betrag_cent - COALESCE(z_sum.betrag_cent, 0))), 0) AS offen_cent
+FROM therapeut t
+LEFT JOIN termin te ON te.therapeut_id = t.id
+  AND te.status = 'stattgefunden'
+  AND te.beginn >= '2026-01-01'
+  AND te.beginn < '2027-01-01'
+LEFT JOIN rechnung r ON r.termin_id = te.id AND r.storniert = 0
+LEFT JOIN (
+  SELECT rechnung_id, SUM(betrag_cent) AS betrag_cent
+  FROM zahlung
+  GROUP BY rechnung_id
+) z_sum ON z_sum.rechnung_id = r.id
+WHERE t.aktiv = 1
+GROUP BY t.id, t.name
+ORDER BY offen_cent DESC, name ASC
+```
+
+This should be correct. Now let me write the TypeScript file.

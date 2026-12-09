@@ -1,0 +1,82 @@
+The test expects that `min()` throws a `FormelFehler` at position 4 (the position of `)`), not position 0 (the position of the function name `min`).
+
+Looking at the test: `min()` - the string is `min()`, so:
+- Position 0: 'm'
+- Position 1: 'i'
+- Position 2: 'n'
+- Position 3: '('
+- Position 4: ')'
+
+The expected position is 4, which is the position of `)`. So when `min` is called with no arguments, the error should be thrown at the position of the closing parenthesis, not at the position of the function name.
+
+Let me look at my current code for the `runde` and `min`/`max` cases:
+
+```typescript
+case "min": {
+  if (node.args.length === 0) {
+    throw new FormelFehler("min braucht mindestens ein Argument", node.pos);
+  }
+  ...
+}
+```
+
+The `node.pos` is the position of the function name `min` which is 0. But the test expects position 4 (the `)`).
+
+I need to change the error position for "min" and "max" with no arguments to the position of the closing parenthesis. But how do I get that position?
+
+Looking at the parser, when we parse a function call:
+```
+this.next(); // consume '('
+const args: AstNode[] = [];
+const after = this.peek();
+if (after !== undefined && after.type !== "rp") {
+  args.push(this.comparison());
+  ...
+}
+this.next(); // consume ')'
+```
+
+I need to store the position of the closing parenthesis in the AST node, or I need to store it somewhere accessible.
+
+Actually, the simplest approach would be to store the position of the closing parenthesis in the call node. Let me add a `closePos` field to the call node.
+
+Wait, let me reconsider. The test says position 4 for `min()`. The `)` is at position 4. So I need to throw the error at the position of `)`.
+
+I'll add a `closePos` property to the call AST node that stores the position of the closing parenthesis. Then in the evaluator, when checking for minimum arguments, I'll use `closePos` instead of `pos`.
+
+Actually, let me think about this differently. Maybe I should just use the position of the closing paren. Let me modify the parser to store it.
+
+Let me update the AST node type for "call" to include `closePos`:
+
+```typescript
+| { type: "call"; name: string; args: AstNode[]; pos: number; closePos: number };
+```
+
+And in the parser:
+```typescript
+const rp = this.next(); // consume ')'
+return { type: "call", name: t.value, args, pos: t.pos, closePos: rp.pos };
+```
+
+Then in the evaluator:
+```typescript
+case "min": {
+  if (node.args.length === 0) {
+    throw new FormelFehler("min braucht mindestens ein Argument", node.closePos);
+  }
+  ...
+}
+```
+
+Wait, but what about `max` and `runde`? Let me check if similar tests might exist. The problem statement says `min` and `max` need at least one argument, and `runde` needs at least `x` (stellen is optional). So for `runde()` with no args, the error position should also be at the `)`.
+
+Let me apply this fix consistently for all cases where we check argument count.
+
+Actually, let me re-read the problem statement more carefully. It says:
+- `min` und `max` (mindestens ein Argument)
+- `runde(x; stellen)` (stellen ist optional und sonst 0)
+- `wenn(bedingung; dann; sonst)`
+
+For `wenn`, it needs exactly 3 arguments. If it doesn't have 3, what position should the error be at? The problem doesn't specify explicitly, but it's reasonable to use the closing paren position too.
+
+Let me just use `closePos` for all argument count errors.

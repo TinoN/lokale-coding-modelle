@@ -1,0 +1,748 @@
+The user wants me to write a formula evaluator in TypeScript that:
+
+1. No `eval`, `Function`, or external libraries
+2. Supports numbers with comma or dot as decimal separator
+3. Operator precedence (low to high): comparisons, + -, * /, unary -, ^
+4. `^` is right-associative, others left-associative
+5. `-2^2` = -4 (unary minus has lower precedence than ^), `2^-1` = 0.5
+6. Comparisons return 1 or 0
+7. Functions: `min`, `max`, `runde(x; stellen)`, `wenn(bedingung; dann; sonst)`
+8. `wenn` only evaluates the chosen branch
+9. Variable names: start with letter (including umlauts) or `_`, can contain digits after
+10. Spaces allowed everywhere between tokens
+11. Error handling with positions
+
+Let me think about the grammar:
+
+```
+expression     := comparison
+comparison     := additive (compOp additive)*
+compOp         := '<' | '<=' | '>' | '>=' | '=' | '<>'
+additive       := multiplicative (('+' | '-') multiplicative)*
+multiplicative := unary (('*' | '/') unary)*
+unary          := '-' unary | power
+power          := atom ('^' unary)?   // right-associative, and the exponent can be unary
+atom           := number | variable | functionCall | '(' expression ')'
+```
+
+Wait, let me reconsider the precedence:
+- Comparisons: lowest
+- + and -
+- * and /
+- unary - (negation)
+- ^ (highest, right-associative)
+
+So `-2^2` = -(2^2) = -4. This means unary minus has LOWER precedence than `^`.
+And `2^-1` = 2^(-1) = 0.5. This means the exponent of `^` can be a unary expression.
+
+So the grammar should be:
+```
+expression     := comparison
+comparison     := additive (compOp additive)*
+additive       := multiplicative (('+' | '-') multiplicative)*
+multiplicative := unary (('*' | '/') unary)*
+unary          := '-' unary | power
+power          := atom ('^' unary)?   // right-associative, right side is unary (allows 2^-1)
+atom           := number | variable | functionCall | '(' expression ')'
+```
+
+Wait, but if unary is `- unary | power`, and power is `atom ('^' unary)?`, then:
+- `-2^2`: unary sees `-`, then recursive unary → power → atom(2), sees `^`, then unary → power → atom(2). So it's `-(2^2)` = -4. ✓
+- `2^-1`: power → atom(2), sees `^`, then unary → `-` → unary → power → atom(1). So it's `2^(-1)` = 0.5. ✓
+- `2*-3`: multiplicative → unary → power → atom(2), then `*`, then unary → `-` → unary → power → atom(3). So it's `2*(-3)`. ✓
+- `--2`: unary → `-` → unary → `-` → unary → power → atom(2). So it's `-(-2)` = 2. ✓
+
+Now for the lexer/tokenizer, I need to handle:
+- Numbers: digits with `.` or `,` as decimal separator
+- Operators: `+`, `-`, `*`, `/`, `^`, `<`, `<=`, `>`, `>=`, `=`, `<>`
+- Parentheses: `(`, `)`
+- Semicolons: `;`
+- Identifiers (functions/variables): start with letter (including umlauts) or `_`, followed by letters, digits, or `_`
+- Spaces (skip)
+
+Wait, I need to be careful with `=` vs `<>` and `<` vs `<=`. Let me think about tokenization:
+- `<` could be `<`, `<=`, or `<>` 
+- `>` could be `>` or `>=`
+
+For the parser, I'll use a recursive descent approach.
+
+Let me think about the tokenizer more carefully:
+
+When I see `<`:
+- If next is `=`, it's `<=`
+- If next is `>`, it's `<>`
+- Otherwise, it's `<`
+
+When I see `>`:
+- If next is `=`, it's `>=`
+- Otherwise, it's `>`
+
+For identifiers, I need to check if it's a function name (followed by `(`) or a variable.
+
+Actually, let me think about this differently. I'll tokenize first, then parse.
+
+Token types: NUMBER, IDENT, OPERATOR, LPAREN, RPAREN, SEMICOLON
+
+Wait, for `wenn`, I need lazy evaluation. So `wenn` is special - I need to parse its arguments without evaluating them first, then evaluate only the chosen branch.
+
+Let me think about how to handle this. I could either:
+1. Make the parser return AST nodes, and evaluation happens on the AST
+2. Use a callback/deferred evaluation approach
+
+Option 1 seems cleaner. Let me build an AST and then evaluate.
+
+Actually, for a simpler approach, I can use a parser that returns a function (thunk) for lazy evaluation. Or I can just build an AST.
+
+Let me go with an AST approach:
+
+```typescript
+type AstNode = 
+  | { type: 'number', value: number }
+  | { type: 'variable', name: string, position: number }
+  | { type: 'binary', op: string, left: AstNode, right: AstNode, position: number }
+  | { type: 'unary', op: string, operand: AstNode, position: number }
+  | { type: 'function', name: string, args: AstNode[], position: number }
+```
+
+For `wenn`, the args are not evaluated immediately - they're AST nodes that get evaluated on demand.
+
+Let me now write the code:
+
+```typescript
+export class FormelFehler extends Error {
+  position: number;
+  constructor(message: string, position: number) {
+    super(message);
+    this.position = position;
+  }
+}
+
+type Token = {
+  type: 'number' | 'ident' | 'op' | '(' | ')' | ';';
+  value: string;
+  position: number;
+};
+
+type AstNode = 
+  | { type: 'number'; value: number }
+  | { type: 'variable'; name: string; position: number }
+  | { type: 'binary'; op: string; left: AstNode; right: AstNode; position: number }
+  | { type: 'unary'; op: string; operand: AstNode; position: number }
+  | { type: 'call'; name: string; args: AstNode[]; position: number };
+
+function tokenize(formel: string): Token[] {
+  const tokens: Token[] = [];
+  let i = 0;
+  
+  while (i < formel.length) {
+    // Skip whitespace
+    if (/\s/.test(formel[i])) { i++; continue; }
+    
+    // Number
+    if (/[0-9]/.test(formel[i]) || (formel[i] === '.' && i + 1 < formel.length && /[0-9]/.test(formel[i+1]))) {
+      const start = i;
+      while (i < formel.length && /[0-9]/.test(formel[i])) i++;
+      if (i < formel.length && (formel[i] === '.' || formel[i] === ',') && i + 1 < formel.length && /[0-9]/.test(formel[i+1])) {
+        i++; // skip decimal separator
+        while (i < formel.length && /[0-9]/.test(formel[i])) i++;
+      }
+      tokens.push({ type: 'number', value: formel.slice(start, i), position: start });
+      continue;
+    }
+    
+    // Identifier (letter including umlauts, or _)
+    if (/[a-zA-ZäöüÄÖÜß_]/.test(formel[i])) {
+      const start = i;
+      i++;
+      while (i < formel.length && /[a-zA-ZäöüÄÖÜß_0-9]/.test(formel[i])) i++;
+      tokens.push({ type: 'ident', value: formel.slice(start, i), position: start });
+      continue;
+    }
+    
+    // Two-character operators
+    if (i + 1 < formel.length) {
+      const two = formel.slice(i, i + 2);
+      if (two === '<=' || two === '>=' || two === '<>') {
+        tokens.push({ type: 'op', value: two, position: i });
+        i += 2;
+        continue;
+      }
+    }
+    
+    // Single character operators
+    if ('+-*/^=<>'.includes(formel[i])) {
+      tokens.push({ type: 'op', value: formel[i], position: i });
+      i++;
+      continue;
+    }
+    
+    if (formel[i] === '(') {
+      tokens.push({ type: '(', value: '(', position: i });
+      i++;
+      continue;
+    }
+    
+    if (formel[i] === ')') {
+      tokens.push({ type: ')', value: ')', position: i });
+      i++;
+      continue;
+    }
+    
+    if (formel[i] === ';') {
+      tokens.push({ type: ';', value: ';', position: i });
+      i++;
+      continue;
+    }
+    
+    // Unexpected character
+    throw new FormelFehler(`Unerwartetes Zeichen: '${formel[i]}'`, i);
+  }
+  
+  return tokens;
+}
+```
+
+Now the parser. I'll use recursive descent with a token index.
+
+For `wenn` to be lazy, I need to parse the arguments as AST nodes but not evaluate them. Since I'm building an AST, all arguments are AST nodes anyway - I just need to not evaluate them during evaluation of `wenn`.
+
+Let me write the parser:
+
+```typescript
+function parse(tokens: Token[]): AstNode {
+  let pos = 0;
+  
+  function peek(): Token | undefined { return tokens[pos]; }
+  function next(): Token { 
+    if (pos >= tokens.length) throw new FormelFehler('Unerwartetes Ende', formel.length);
+    return tokens[pos++]; 
+  }
+  
+  // ... grammar rules
+}
+```
+
+Hmm, I need the formula length for the "unexpected end" error. Let me pass it as a parameter or close over it.
+
+Let me restructure:
+
+```typescript
+export function berechne(formel: string, variablen?: Record<string, number>): number {
+  const tokens = tokenize(formel);
+  const ast = parse(tokens, formel.length);
+  return evaluate(ast, variablen || {});
+}
+```
+
+Now let me think about the `runde` function. "Kaufmännisch" (commercial rounding) means: round half away from zero. So 0.5 rounds to 1, -0.5 rounds to -1.
+
+Actually, "kaufmännisch runden" typically means:
+- If the digit after the rounding position is 5 (and nothing after, or zeros after), round up (away from zero)
+- Otherwise, round to nearest
+
+In JavaScript, `Math.round` rounds half up (towards +∞), not away from zero. So `Math.round(-0.5)` = 0, but kaufmännisch should give -1.
+
+Let me implement it properly:
+```typescript
+function kaufmaennischRunden(x: number, stellen: number): number {
+  const factor = Math.pow(10, stellen);
+  const shifted = x * factor;
+  // Round half away from zero
+  if (shifted >= 0) {
+    return Math.round(shifted) / factor;
+  } else {
+    return -Math.round(-shifted) / factor;
+  }
+}
+```
+
+Wait, `Math.round(-0.5)` is `-0` in JS (actually it's `0`... let me check). Actually in JavaScript, `Math.round(-0.5)` returns `-0` which is `0`. So for kaufmännisch:
+- `runde(2.5)` should be `3`
+- `runde(-2.5)` should be `-3`
+
+Using the approach above:
+- `x = -2.5, stellen = 0`: `shifted = -2.5`, since shifted < 0: `-Math.round(2.5) / 1 = -3`. ✓
+- `x = 2.5, stellen = 0`: `shifted = 2.5`, since shifted >= 0: `Math.round(2.5) / 1 = 3`. ✓
+
+Good.
+
+Now, there's a floating point issue with `x * factor`. For example, `0.1 * 10` might not be exactly `1`. But I'll ignore that for now and hope the test cases are reasonable.
+
+Actually, a more robust approach:
+```typescript
+function kaufmaennischRunden(x: number, stellen: number): number {
+  // Use string manipulation or a more careful approach
+  // Actually, let's use the standard approach but handle the edge case
+  const factor = Math.pow(10, stellen);
+  const shifted = x * factor;
+  let rounded: number;
+  if (shifted >= 0) {
+    rounded = Math.round(shifted);
+  } else {
+    rounded = -Math.round(-shifted);
+  }
+  return rounded / factor;
+}
+```
+
+Hmm, but `Math.round` has its own issues. `Math.round(0.5)` = 1, `Math.round(1.5)` = 2, `Math.round(2.5)` = 3. Actually in modern JS, `Math.round` rounds half towards positive infinity, so `Math.round(-2.5)` = `-2`. That's why I use the negation trick.
+
+Let me reconsider. `Math.round(-2.5)` in JavaScript returns `-2` (rounds towards +∞). With my approach:
+- `x = -2.5`, `shifted = -2.5`, `shifted < 0`, so `-Math.round(2.5) = -3`. ✓
+
+OK, I think this works.
+
+Now let me think about the `.` as decimal separator vs potential confusion. The spec says numbers can have `.` or `,` as decimal separator. What about `.` alone (like `.5`)? Let me check the spec again: "Zahlen haben Komma oder Punkt als Dezimalzeichen: `1,5` und `1.5`." So it seems like there should be at least one digit before the decimal separator. I'll require a digit before the decimal separator.
+
+Wait, actually let me re-read: it just says the decimal character is comma or dot. It doesn't say whether `.5` is valid. I'll be safe and require at least one digit before the separator. Actually, let me allow `.5` too just in case... No, the examples show `1,5` and `1.5`, suggesting there's always a digit before. But to be safe, let me also handle the case where the number starts with a dot (like `.5`). Actually, looking at my tokenizer, I already handle this with the check `(formel[i] === '.' && i + 1 < formel.length && /[0-9]/.test(formel[i+1]))`. But wait, `.` could also be a problem if it's used as something else. Since there's no dot operator in this language, I think it's fine.
+
+Hmm, but what about `,`? In some locales, `,` is the decimal separator. But could `,` also be an argument separator? The spec says arguments are separated by `;`. So `,` is only a decimal separator. Good.
+
+Wait, but what about `1,5,3`? That would be tokenized as the number `1,5` (consuming `1,5`) and then `,3` which would fail. Actually, `1,5` - the comma is consumed as part of the number because the next char is a digit. Then `3` would be a separate number token. That might cause a parse error. I think that's fine.
+
+Let me now write the full parser:
+
+```typescript
+function parse(tokens: Token[], formelLength: number): AstNode {
+  let pos = 0;
+  
+  function peek(): Token | undefined { return pos < tokens.length ? tokens[pos] : undefined; }
+  
+  function expect(type: string, value?: string): Token {
+    const t = peek();
+    if (!t) throw new FormelFehler('Unerwartetes Ende', formelLength);
+    if (t.type !== type || (value !== undefined && t.value !== value)) {
+      throw new FormelFehler(`Unerwartetes Zeichen: '${t.value}'`, t.position);
+    }
+    pos++;
+    return t;
+  }
+  
+  function parseExpression(): AstNode {
+    return parseComparison();
+  }
+  
+  function parseComparison(): AstNode {
+    let left = parseAdditive();
+    while (peek() && peek()!.type === 'op' && ['<', '<=', '>', '>=', '=', '<>'].includes(peek()!.value)) {
+      const op = next();
+      const right = parseAdditive();
+      left = { type: 'binary', op: op.value, left, right, position: op.position };
+    }
+    return left;
+  }
+  
+  function parseAdditive(): AstNode {
+    let left = parseMultiplicative();
+    while (peek() && peek()!.type === 'op' && ['+', '-'].includes(peek()!.value)) {
+      const op = next();
+      const right = parseMultiplicative();
+      left = { type: 'binary', op: op.value, left, right, position: op.position };
+    }
+    return left;
+  }
+  
+  function parseMultiplicative(): AstNode {
+    let left = parseUnary();
+    while (peek() && peek()!.type === 'op' && ['*', '/'].includes(peek()!.value)) {
+      const op = next();
+      const right = parseUnary();
+      left = { type: 'binary', op: op.value, left, right, position: op.position };
+    }
+    return left;
+  }
+  
+  function parseUnary(): AstNode {
+    if (peek() && peek()!.type === 'op' && peek()!.value === '-') {
+      const op = next();
+      const operand = parseUnary();
+      return { type: 'unary', op: '-', operand, position: op.position };
+    }
+    return parsePower();
+  }
+  
+  function parsePower(): AstNode {
+    const base = parseAtom();
+    if (peek() && peek()!.type === 'op' && peek()!.value === '^') {
+      const op = next();
+      // Right side of ^ is unary to allow 2^-1
+      const exp = parseUnary();
+      return { type: 'binary', op: '^', left: base, right: exp, position: op.position };
+    }
+    return base;
+  }
+  
+  function parseAtom(): AstNode {
+    const t = peek();
+    if (!t) throw new FormelFehler('Unerwartetes Ende', formelLength);
+    
+    if (t.type === 'number') {
+      pos++;
+      const value = parseFloat(t.value.replace(',', '.'));
+      return { type: 'number', value };
+    }
+    
+    if (t.type === 'ident') {
+      pos++;
+      // Check if it's a function call
+      if (peek() && peek()!.type === '(') {
+        return parseFunctionCall(t);
+      }
+      return { type: 'variable', name: t.value, position: t.position };
+    }
+    
+    if (t.type === '(') {
+      pos++;
+      const expr = parseExpression();
+      expect(')');
+      return expr;
+    }
+    
+    throw new FormelFehler(`Unerwartetes Zeichen: '${t.value}'`, t.position);
+  }
+  
+  function parseFunctionCall(nameToken: Token): AstNode {
+    const name = nameToken.value.toLowerCase(); // or not? Let me think...
+    // Actually, the spec says min, max, runde, wenn - let me check if they're case-sensitive
+    // I'll assume case-insensitive for safety, or maybe case-sensitive. Let me go case-sensitive for now.
+    
+    pos++; // consume '('
+    const args: AstNode[] = [];
+    
+    if (peek() && peek()!.type !== ')') {
+      args.push(parseExpression());
+      while (peek() && peek()!.type === ';') {
+        pos++; // consume ';'
+        args.push(parseExpression());
+      }
+    }
+    
+    expect(')');
+    return { type: 'call', name: nameToken.value, args, position: nameToken.position };
+  }
+  
+  const result = parseExpression();
+  if (pos < tokens.length) {
+    throw new FormelFehler(`Unerwartetes Zeichen: '${tokens[pos].value}'`, tokens[pos].position);
+  }
+  return result;
+}
+```
+
+Wait, for `runde`, `stellen` is optional. So `runde(x)` is valid (stellen defaults to 0). And `runde(x; stellen)` is also valid. So the args array could have 1 or 2 elements.
+
+For `wenn`, it needs exactly 3 args. For `min` and `max`, at least 1 arg.
+
+Now the evaluator:
+
+```typescript
+function evaluate(node: AstNode, variablen: Record<string, number>): number {
+  switch (node.type) {
+    case 'number':
+      return node.value;
+    
+    case 'variable':
+      if (!(node.name in variablen)) {
+        throw new FormelFehler(`Unbekannte Variable: '${node.name}'`, node.position);
+      }
+      return variablen[node.name];
+    
+    case 'binary':
+      return evaluateBinary(node, variablen);
+    
+    case 'unary':
+      return -evaluate(node.operand, variablen);
+    
+    case 'call':
+      return evaluateCall(node, variablen);
+  }
+}
+
+function evaluateBinary(node: Extract<AstNode, {type: 'binary'}>, variablen: Record<string, number>): number {
+  const left = evaluate(node.left, variablen);
+  const right = evaluate(node.right, variablen);
+  
+  switch (node.op) {
+    case '+': return left + right;
+    case '-': return left - right;
+    case '*': return left * right;
+    case '/':
+      if (right === 0) throw new FormelFehler('Division durch 0', node.position);
+      return left / right;
+    case '^': return Math.pow(left, right);
+    case '<': return left < right ? 1 : 0;
+    case '<=': return left <= right ? 1 : 0;
+    case '>': return left > right ? 1 : 0;
+    case '>=': return left >= right ? 1 : 0;
+    case '=': return left === right ? 1 : 0;
+    case '<>': return left !== right ? 1 : 0;
+    default: throw new FormelFehler('Unbekannter Operator', node.position);
+  }
+}
+
+function evaluateCall(node: Extract<AstNode, {type: 'call'}>, variablen: Record<string, number>): number {
+  const name = node.name.toLowerCase();
+  
+  switch (name) {
+    case 'min':
+      if (node.args.length < 1) throw new FormelFehler('min benötigt mindestens ein Argument', node.position);
+      return Math.min(...node.args.map(a => evaluate(a, variablen)));
+    
+    case 'max':
+      if (node.args.length < 1) throw new FormelFehler('max benötigt mindestens ein Argument', node.position);
+      return Math.max(...node.args.map(a => evaluate(a, variablen)));
+    
+    case 'runde':
+      if (node.args.length < 1 || node.args.length > 2) {
+        throw new FormelFehler('runde erwartet 1 oder 2 Argumente', node.position);
+      }
+      const x = evaluate(node.args[0], variablen);
+      const stellen = node.args.length === 2 ? evaluate(node.args[1], variablen) : 0;
+      return kaufmaennischRunden(x, stellen);
+    
+    case 'wenn':
+      if (node.args.length !== 3) throw new FormelFehler('wenn erwartet 3 Argumente', node.position);
+      const bedingung = evaluate(node.args[0], variablen);
+      if (bedingung !== 0) {
+        return evaluate(node.args[1], variablen);
+      } else {
+        return evaluate(node.args[2], variablen);
+      }
+    
+    default:
+      throw new FormelFehler(`Unbekannte Funktion: '${node.name}'`, node.position);
+  }
+}
+```
+
+Wait, I need to think about when `wenn` only evaluates the chosen branch. In my AST approach, the arguments are already parsed into AST nodes but not evaluated. The evaluation only happens when `evaluate` is called on them. So in `evaluateCall` for `wenn`, I only call `evaluate` on the chosen branch. This correctly implements lazy evaluation. ✓
+
+Now let me think about edge cases:
+
+1. `-2^2` should be -4:
+   - Parser: parseUnary sees `-`, calls parseUnary recursively → parsePower → parseAtom gets `2`, sees `^`, gets unary → parsePower → atom `2`. So AST: unary('-', binary('^', 2, 2)).
+   - Eval: -(2^2) = -4. ✓
+
+2. `2^-1` should be 0.5:
+   - Parser: parseUnary → parsePower → atom `2`, sees `^`, gets parseUnary → sees `-`, gets parseUnary → parsePower → atom `1`. So AST: binary('^', 2, unary('-', 1)).
+   - Eval: 2^(-1) = 0.5. ✓
+
+3. `2*-3` should work:
+   - parseMultiplicative: parseUnary → parsePower → atom `2`, then `*`, then parseUnary → `-` → parseUnary → parsePower → atom `3`. AST: binary('*', 2, unary('-', 3)).
+   - Eval: 2 * (-3) = -6. ✓
+
+4. `--2` should be 2:
+   - parseUnary → `-` → parseUnary → `-` → parseUnary → parsePower → atom `2`. AST: unary('-', unary('-', 2)).
+   - Eval: -(-2) = 2. ✓
+
+5. Right-associativity of `^`: `2^3^2` should be `2^(3^2)` = 2^9 = 512.
+   - parsePower: atom `2`, sees `^`, then parseUnary → parsePower → atom `3`, sees `^`, then parseUnary → parsePower → atom `2`. So AST: binary('^', 2, binary('^', 3, 2)).
+   - Wait, that's `2^(3^2)` because the right side of the first `^` is the whole expression `3^2`. Let me trace more carefully.
+   - `parsePower`: base = atom(2). Sees `^`. exp = parseUnary().
+   - `parseUnary`: no `-`, so calls parsePower().
+   - `parsePower`: base = atom(3). Sees `^`. exp = parseUnary().
+   - `parseUnary`: no `-`, so calls parsePower().
+   - `parsePower`: base = atom(2). No `^`. Returns atom(2).
+   - Back: parsePower returns binary('^', 3, 2).
+   - Back: parseUnary returns binary('^', 3, 2).
+   - Back: parsePower returns binary('^', 2, binary('^', 3, 2)).
+   - Eval: 2^(3^2) = 2^9 = 512. ✓ Right-associative!
+
+6. Left-associativity of `+`: `1-2-3` should be `(1-2)-3` = -4.
+   - parseAdditive: left = atom(1). Sees `-`, right = parseMultiplicative → atom(2). left = binary('-', 1, 2). Sees `-`, right = atom(3). left = binary('-', binary('-', 1, 2), 3).
+   - Eval: (1-2)-3 = -4. ✓
+
+Now let me think about the error for unknown functions. The spec says "unbekannter Variable oder Funktion (Position des Namensanfangs)". So the position should be the start of the name.
+
+For the "unexpected end" error, the position should be the length of the formula. Let me make sure I handle this correctly.
+
+When would we get an unexpected end?
+- `1 +` → after parsing `1`, we see `+`, try to parse the right side, but there are no more tokens.
+- `(1 + 2` → after parsing the expression, we expect `)` but there are no more tokens.
+
+In my parser, when I call `peek()` and it returns undefined, that's when we've hit the end. I need to throw the error with position = formel.length.
+
+Let me also think about what happens with something like `1 2` - two numbers in a row. After parsing `1` as a complete expression, there are still tokens left. I check `if (pos < tokens.length)` at the end and throw an error. But what error message? The spec says "unerwartetes Zeichen". The position should be the position of the unexpected token. That's what I do.
+
+Actually, wait - let me re-read the spec: "unerwartetem Zeichen (Position des Zeichens)". So for unexpected characters during tokenization, it's the position of that character. For unexpected end, it's the length of the formula. For unexpected token after complete parse, it's... also the position of that token I think.
+
+Let me also think about: what if someone writes `1,5,3`? The tokenizer would produce `number(1,5)` then `number(3)`. Wait no - after consuming `1,5`, the next char is `,`. Since `,` is not a valid start of a number (no digit before it... wait, the comma IS the decimal separator). Let me check my tokenizer logic:
+
+After `1,5` is consumed, `i` points to the second `,`. My number parsing checks: if current char is `,` or `.` and next char is a digit. The next char is `3` which is a digit. So it would try to parse `1,5,3` as a number? No wait, my number parsing only consumes one decimal separator. Let me re-check:
+
+```
+while (i < formel.length && /[0-9]/.test(formel[i])) i++;
+if (i < formel.length && (formel[i] === '.' || formel[i] === ',') && i + 1 < formel.length && /[0-9]/.test(formel[i+1])) {
+  i++; // skip decimal separator
+  while (i < formel.length && /[0-9]/.test(formel[i])) i++;
+}
+```
+
+So for `1,5,3`:
+- First while: consumes `1`, i=1
+- Check: `formel[1]` is `,`, `formel[2]` is `5` (digit). So i++ (now i=2), then consumes `5` (i=3).
+- Now i=3, `formel[3]` is `,`. The number token is `1,5`.
+- Next iteration: i=3, `formel[3]` is `,`. Not a digit, not a letter, not an operator... it's not in `+-*/^=<>`. It's not `(`, `)`, `;`. So we throw "unexpected character" at position 3.
+
+Hmm, but actually `,` might not be considered an "unexpected character" in all contexts. But since arguments are separated by `;`, a stray `,` should indeed be an error. I think that's fine.
+
+Actually wait, I just realized there might be an issue with my number tokenizer. What about just `5,` at the end? Like `1+5,` - the `5` is consumed, then `,` is the current char. The check is `(formel[i] === ',' ) && i + 1 < formel.length && /[0-9]/.test(formel[i+1])`. Since `i+1 >= formel.length` or the next char isn't a digit, the number `5` is consumed without the comma. Then `,` would be the next token... which is unexpected. That seems right.
+
+What about `.5`? My tokenizer checks: `formel[i] === '.' && i + 1 < formel.length && /[0-9]/.test(formel[i+1])`. So `.5` would be tokenized as a number with value `.5`, which `parseFloat(".5")` handles correctly (gives 0.5). But the spec says "Zahlen haben Komma oder Punkt als Dezimalzeichen" with examples `1,5` and `1.5`. It's not clear if `.5` is valid. I'll keep it working since it doesn't hurt.
+
+Hmm wait, actually let me reconsider. What about `5.` followed by nothing? Like `5.` at the end. My tokenizer: consumes `5`, then checks `formel[i] === '.'` but `i + 1 >= formel.length`, so the condition fails. The number `5` is tokenized. Then `.` is the next character. It's not a digit, not a letter... it falls through to "unexpected character". That seems reasonable.
+
+But what about `5.0`? Consumes `5`, sees `.`, next is `0` (digit), so consumes `.0`. Token is `5.0`. ✓
+
+What about `5.5.5`? Consumes `5`, sees `.`, next is `5`, consumes `.5`. Token is `5.5`. Then `.` is next - unexpected character at that position. I think that's fine.
+
+Now, one more thing I want to be careful about: the `,` in the number. When I do `parseFloat(t.value.replace(',', '.'))`, this should work. `parseFloat("1,5".replace(",", "."))` = `parseFloat("1.5")` = 1.5. ✓
+
+Let me also think about whether I need to handle the case where a `,` appears as a decimal separator but there's no digit before it, like `,5`. My tokenizer requires a digit or `.` (with next digit) to start a number. `,5` would not be recognized as a number start, so `,` would be "unexpected character". I think that's fine based on the spec.
+
+Now let me also handle the `runde` function argument count validation. The spec says `stelle` is optional and defaults to 0. So 1 or 2 args are valid. If 0 args, that's an error. If 3+ args, that's also an error. Actually, should I validate this at parse time or eval time? I'll do it at eval time for simplicity, but actually the spec might expect it at parse time for error reporting... Hmm, the spec only mentions specific error types: unexpected character, unexpected end, unknown variable/function, division by zero. It doesn't mention wrong argument count. So maybe I should just let it work with what's given and not worry about argument count errors? Or should I throw a FormelFehler?
+
+I think I should be lenient - if `runde` gets 1 arg, use 0 for stellen. If it gets 2, use the second. If it gets 0 or more than 2, that's probably a parse error... but the spec doesn't mention it. I'll just handle 1 or 2 args and for other counts, maybe throw a generic error. Actually, let me just be pragmatic: for `min`/`max`, if there are 0 args, it would be a problem with `Math.min()`. For `wenn`, wrong arg count is a problem. I'll throw FormelFehler for these edge cases.
+
+Actually, looking at this more carefully, the spec says:
+- `min` and `max` (mindestens ein Argument)
+- `runde(x; stellen)` (stelle optional, default 0)
+- `wenn(bedingung; dann; sonst)` - exactly 3 args
+
+I'll validate and throw FormelFehler for wrong argument counts.
+
+Wait, but what position to use? The spec only mentions positions for the 4 error types. For argument count errors, I'll use the function name position.
+
+Let me now think about the `= ` operator. In my tokenizer, `=` is a single-character operator. But what if someone writes `=<`? That would be `=` followed by `<`. The parser would try to parse `=<` as: comparison with `=`, then the right side starts with `<`... that would be a unary minus? No, `<` is not unary. So it would fail at parseAtom because `<` is not a valid atom start. That's fine.
+
+What about `<>` being tokenized? My tokenizer checks two-char operators first, so `<>` would be tokenized as a single token. ✓
+
+Now let me finalize the code. I need to be careful about the TypeScript type system. The spec says "nur entfernbare Typ-Syntax: kein enum, kein namespace, keine Parameter-Eigenschaften im Konstruktor." So I can use type annotations, type aliases, interfaces, etc., but not enums, namespaces, or parameter properties like `constructor(public x: number)`.
+
+For the `FormelFehler` class, I need to set `position` manually since I can't use parameter properties.
+
+Let me also double-check: the spec says the file runs directly in Node 26 without translation. So I should avoid TypeScript features that aren't just type annotations. Things like:
+- Type aliases: ✓ (removed at compile time)
+- Interfaces: ✓
+- Type annotations on variables, parameters, return types: ✓
+- `as` casts: ✓
+- Non-null assertion `!`: ✓
+- `enum`: ✗
+- `namespace`: ✗
+- Parameter properties in constructor: ✗
+
+Wait, actually "läuft direkt in Node 26 ohne Übersetzung" - Node 26 should support type stripping natively (TypeScript type stripping was stabilized). Let me make sure I don't use anything that requires actual compilation.
+
+Actually, Node.js 22.6+ supports `--experimental-strip-types` and Node 23+ makes it more stable. Node 26 should definitely support it. The key constraint is: only removable type syntax. So:
+- Type annotations: OK
+- `interface`: OK (but not emitted)
+- `type` aliases: OK
+- `as` assertions: OK
+- Non-null assertions (`!`): OK
+- `enum`: NOT OK (it's a runtime construct in TS)
+- `namespace`: NOT OK (it's a runtime construct)
+- Parameter properties (`constructor(private x: number)`): NOT OK
+- Generic type parameters in functions/classes: I think these are OK since they're erased
+
+Let me write the final code. I'll use a discriminated union for the AST node type.
+
+Actually, one more thing: for the `FormelFehler` class, I need to make sure it extends `Error` properly. In ES2015+, this works fine. But with type stripping, I just need to make sure I don't use parameter properties.
+
+Let me also think about the `=` operator for equality. Floating point equality is tricky. The spec says "Vergleiche ergeben 1 oder 0." I'll just use `===` for `=` and `!==` for `<>`. If the tests expect approximate comparison, they'll use values that are exactly equal.
+
+OK, I think I have a good plan. Let me write the complete code.
+
+One more consideration: should function names be case-sensitive or case-insensitive? The spec lists them in lowercase (`min`, `max`, `runde`, `wenn`). I'll make them case-insensitive by lowercasing during evaluation. Actually, let me re-read: "Funktionen, Argumente durch `;` getrennt: `min` und `max`..." - it seems like they're specific names. I'll be case-insensitive to be safe.
+
+Wait, but if function names are case-insensitive, what about variables? If someone has a variable named `MIN` and also uses `min(...)`, there could be confusion. I think function names are matched case-insensitively, and if an identifier is followed by `(`, it's treated as a function call (and if the function name is unknown, it's an error). If it's not followed by `(`, it's a variable.
+
+Actually, I just realized: what if someone writes `min` without parentheses? Then it would be treated as a variable named `min`, and if it's not in the `variablen` record, it would throw "unbekannte Variable". I think that's fine.
+
+What about `min()` with no arguments? My parser would produce a call with 0 args. During evaluation, I check `node.args.length < 1` and throw an error. That seems right.
+
+Let me also consider: what if an identifier like `min` is followed by something that's not `(`? Like `min + 1`? Then `min` is a variable. If `variablen.min` exists, it returns that value. Otherwise, error. ✓
+
+Alright, I'm going to write the final solution now.
+
+One more edge case: what about `2^2^3`? 
+- parsePower: base = atom(2), sees `^`, exp = parseUnary() → parsePower → atom(2), sees `^`, exp = parseUnary() → parsePower → atom(3). No `^`. Returns atom(3). Back: parsePower returns binary('^', 2, 3). Back: parseUnary returns binary('^', 2, 3). Back: outer parsePower returns binary('^', 2, binary('^', 2, 3)).
+- Eval: 2^(2^3) = 2^8 = 256. ✓ Right-associative!
+
+And `2*3*4`:
+- parseMultiplicative: left = atom(2), sees `*`, right = atom(3). left = binary('*', 2, 3). Sees `*`, right = atom(4). left = binary('*', binary('*', 2, 3), 4).
+- Eval: (2*3)*4 = 24. ✓ Left-associative!
+
+I'm satisfied. Let me write the code.
+
+Actually, I want to reconsider one thing about the unary minus and its interaction with `^`. The spec says:
+- "Vorzeichen von niedrig nach hoch: ..., dann das Vorzeichen `-`, dann `^`"
+
+So the precedence from low to high is: comparisons, +/-, */, unary -, ^.
+
+This means unary - binds tighter than * / but looser than ^. So:
+- `-2^2`: Since ^ has higher precedence than unary -, this is `-(2^2)` = -4. ✓
+- `-2*3`: Since unary - has higher precedence than *, this is `(-2)*3` = -6. But wait, with my grammar:
+  - parseMultiplicative calls parseUnary for the left operand
+  - parseUnary sees `-`, gets parseUnary → parsePower → atom(2). Returns unary('-', 2).
+  - Back in parseMultiplicative: left = unary('-', 2). Sees `*`, right = parseUnary → parsePower → atom(3). Returns binary('*', unary('-', 2), 3).
+  - Eval: (-2)*3 = -6. ✓
+
+- `2*-3`: parseMultiplicative: left = parseUnary → parsePower → atom(2). Sees `*`, right = parseUnary → sees `-`, gets parseUnary → parsePower → atom(3). Returns unary('-', 3). So: binary('*', 2, unary('-', 3)). Eval: 2*(-3) = -6. ✓
+
+- `-2^2`: parseUnary sees `-`, gets parseUnary → parsePower → atom(2), sees `^`, gets parseUnary → parsePower → atom(2). Returns binary('^', 2, 2). Back: returns unary('-', binary('^', 2, 2)). Eval: -(4) = -4. ✓
+
+- `2^-1`: parsePower → atom(2), sees `^`, gets parseUnary → sees `-`, gets parseUnary → parsePower → atom(1). Returns unary('-', 1). Back: parsePower returns binary('^', 2, unary('-', 1)). Eval: 2^(-1) = 0.5. ✓
+
+All good!
+
+Now about `+` unary. The spec only mentions `-` as a sign. I won't handle `+2` as a special unary plus, but `+2` would be parsed as a binary `+` at the additive level... wait, no. At the top level, `parseAdditive` calls `parseMultiplicative` for the left side. If the first token is `+`, it's not a valid start for `parseMultiplicative` → `parseUnary` → `parsePower` → `parseAtom`. `parseAtom` would see a `+` operator token and throw "unexpected character". 
+
+Hmm, is `+2` valid? The spec only mentions `-` as a sign operator. I think `+2` should be... well, it's not mentioned. Let me not support unary `+`. If someone writes `+2`, it would be an error. I think that's fine.
+
+Actually wait, what about `1+-2`? Let's trace:
+- parseAdditive: left = parseMultiplicative → parseUnary → parsePower → atom(1). Back: left = number(1).
+- Peek: `+`. It's in the `+`/`-` set. So we consume `+` as the operator.
+- right = parseMultiplicative → parseUnary → sees `-`, consumes it, gets parseUnary → parsePower → atom(2). Returns unary('-', 2).
+- So: binary('+', 1, unary('-', 2)). Eval: 1 + (-2) = -1. ✓
+
+And `1--2`:
+- parseAdditive: left = atom(1). Sees `-`, consumes. right = parseMultiplicative → parseUnary → sees `-`, consumes, gets parseUnary → parsePower → atom(2). Returns unary('-', 2). So parseUnary returns unary('-', unary('-', 2)).
+- Actually wait. Let me re-trace. parseMultiplicative calls parseUnary. parseUnary sees `-`, consumes it, calls parseUnary recursively. That inner parseUnary: peek is `2` (a number), not `-`, so calls parsePower → atom(2). Returns number(2). Back: outer parseUnary returns unary('-', number(2)). Back: parseMultiplicative returns unary('-', number(2)). Back in parseAdditive: right = unary('-', number(2)). So left = binary('-', number(1), unary('-', number(2))).
+- Eval: 1 - (-2) = 3. ✓
+
+Great, that works because after the binary `-` is consumed, the right side is parsed as parseMultiplicative which calls parseUnary which handles the second `-` as unary minus.
+
+Now let me write the complete final code.
+
+Wait, I realize I should double-check: in my grammar, is there a case where I need to handle `+` as unary? Like `2*-+3`? Let's see: parseMultiplicative: left = atom(2), sees `*`, right = parseUnary → sees `-`, gets parseUnary → sees `+`... parseAtom sees `+` operator, throws error. I think that's fine - `+` as unary is not supported.
+
+Let me finalize. I'll put everything together now.
+
+Actually, let me reconsider the error message format. The spec says:
+- "unerwartetem Zeichen (Position des Zeichens)" - I use the position of the character
+- "unerwartetem Ende (Position gleich Länge der Formel)" - position = formel.length
+- "unbekannter Variable oder Funktion (Position des Namensanfangs)" - position of the start of the name
+- "Division durch 0 (Position des `/`)" - position of the `/` operator
+
+For division by zero, I store the position of the `/` token in the binary node. ✓
+For unknown variable, I store the position of the identifier token. ✓
+For unknown function, I store the position of the function name token. ✓
+
+I think the error messages themselves can be anything reasonable. Let me use German messages to match the API.
+
+Let me write the final code now. I'll be careful to only use removable type syntax.
+
+One more thing: I should check if `Math.pow` handles all cases correctly. `Math.pow(2, -1)` = 0.5. ✓. `Math.pow(-8, 1/3)` = NaN in JavaScript. The spec doesn't say anything about handling negative bases with fractional exponents, so I'll leave it as NaN.
+
+Here's my final plan for the structure:
+
+```typescript
+// FormelFehler class
+// Type definitions
+// tokenize function
+// parse function (recursive descent)
+// evaluate function
+// berechne function (main entry point)
+```
+
+Let me write it out.

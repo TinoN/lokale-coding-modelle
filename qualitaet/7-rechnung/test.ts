@@ -1,0 +1,15 @@
+import { t, gleich, wirft, los } from '../helfer.ts';
+import { berechneRechnung as f } from './loesung.ts';
+const p = (menge: number, einzelpreisCent: number, steuersatz = 19, name = 'x') => ({ name, menge, einzelpreisCent, steuersatz });
+t('einfache Rechnung', () => gleich(f([p(2, 5000, 19, 'A')], 0), { positionen: [{ name: 'A', summeCent: 10000, rabattCent: 0 }], steuern: [{ satz: 19, nettoCent: 10000, steuerCent: 1900 }], nettoCent: 10000, bruttoCent: 11900 }));
+t('Gleitkomma: 1,005 x 100', () => gleich(f([p(1.005, 100)], 0).positionen[0].summeCent, 101));
+t('Gleitkomma: 1,115 x 100 und 8,325 x 100', () => gleich(f([p(1.115, 100), p(8.325, 100)], 0).positionen.map(x => x.summeCent), [112, 833]));
+t('Rabatt mit Restverteilung, Gleichstand frueher', () => gleich(f([p(1, 100), p(1, 100), p(1, 100)], 100).positionen.map(x => x.rabattCent), [34, 33, 33]));
+t('groesster Rest gewinnt', () => gleich(f([p(1, 100), p(1, 250), p(1, 150)], 11).positionen.map(x => x.rabattCent), [2, 6, 3]));
+t('mehrere Steuersaetze sortiert', () => gleich(f([p(1, 1000, 19), p(1, 1000, 0), p(1, 1000, 7)], 300).steuern, [{ satz: 0, nettoCent: 900, steuerCent: 0 }, { satz: 7, nettoCent: 900, steuerCent: 63 }, { satz: 19, nettoCent: 900, steuerCent: 171 }]));
+t('Steuer pro Satz, nicht pro Position gerundet', () => gleich(f([p(1, 13), p(1, 13), p(1, 13)], 0).steuern, [{ satz: 19, nettoCent: 39, steuerCent: 7 }]));
+t('Steuer genau auf ,5', () => gleich(f([p(1, 50, 19), p(1, 350, 7)], 0).steuern.map(s => s.steuerCent), [25, 10]));
+t('Rabatt gleich Summe', () => gleich([f([p(1, 33), p(1, 67)], 100).bruttoCent, f([p(1, 33), p(1, 67)], 100).positionen.map(x => x.rabattCent)], [0, [33, 67]]));
+t('leere Rechnung und Nullpreis', () => { gleich(f([], 0), { positionen: [], steuern: [], nettoCent: 0, bruttoCent: 0 }); gleich(f([p(3, 0)], 0).positionen[0].rabattCent, 0); });
+t('ungueltiger Rabatt', () => { for (const r of [-1, 101, 1.5]) wirft(() => f([p(1, 100)], r), e => e instanceof RangeError); });
+los();

@@ -1,0 +1,17 @@
+import { t, gleich, wirft, los } from '../helfer.ts';
+import { parseCsv } from './loesung.ts';
+const f = (s: string) => parseCsv(s).map(o => ({ ...o }));
+const z = (n: number) => (e: any) => new RegExp(`Zeile ${n}(?!\\d)`).test(e.message);
+t('Komma und fehlende Felder', () => gleich(f('a,b,c\n1,2\n'), [{ a: '1', b: '2', c: '' }]));
+t('Semikolon mit BOM und CRLF, Werte ungetrimmt', () => gleich(f('﻿ Name ;Ort\r\nAnna; Berlin \r\n'), [{ Name: 'Anna', Ort: ' Berlin ' }]));
+t('Trennzeichen in Anfuehrungszeichen zaehlt nicht', () => gleich(f('"a,b,c";d\n1;2'), [{ 'a,b,c': '1', d: '2' }]));
+t('Gleichstand: Semikolon vor Komma', () => gleich(f('a;b,c\n1;2,3'), [{ a: '1', 'b,c': '2,3' }]));
+t('Anfuehrungszeichen, Umbruch und Trennzeichen im Feld', () => gleich(f('a,b\n"x ""y"", z","1\r\n2"\n'), [{ a: 'x "y", z', b: '1\r\n2' }]));
+t('Anfuehrungszeichen mitten im Feld ist normal', () => gleich(f('a,b\n5" Rohr,x'), [{ a: '5" Rohr', b: 'x' }]));
+t('leere Zeilen und CR als Zeilenende', () => gleich(f('\r\ra\tb\r\r1\t2\r'), [{ a: '1', b: '2' }]));
+t('Zeile mit leerem Feld in Anfuehrungszeichen zaehlt', () => gleich(f('a,b\n""\n'), [{ a: '', b: '' }]));
+t('doppelte Spaltennamen', () => gleich(f('n,n, n \n1,2,3'), [{ n: '1', n_2: '2', n_3: '3' }]));
+t('zu viele Felder mit Zeilennummer', () => wirft(() => f('a,b\n\n"1\n2",3\n1,2,3\n'), z(5)));
+t('offenes Anfuehrungszeichen mit Zeilennummer', () => wirft(() => f('a,b\n1,2\n3,"x\ny\n'), z(3)));
+t('leerer Text', () => { gleich(f(''), []); gleich(f('\n\n'), []); });
+los();

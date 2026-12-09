@@ -1,0 +1,14 @@
+import { t, gleich, los } from '../helfer.ts';
+import { freieTermine as f } from './loesung.ts';
+const i = (start: number, ende: number) => ({ start, ende });
+t('einfacher Tag', () => gleich(f([i(540, 660)], [], { dauer: 60, raster: 30, puffer: 0 }), [540, 570, 600]));
+t('belegtes Intervall ohne Puffer', () => gleich(f([i(540, 720)], [i(600, 660)], { dauer: 60, raster: 60, puffer: 0 }), [540, 660]));
+t('Puffer auf beiden Seiten', () => gleich(f([i(480, 780)], [i(600, 660)], { dauer: 60, raster: 15, puffer: 15 }), [480, 495, 510, 525, 675, 690, 705, 720]));
+t('Raster zaehlt ab Mitternacht', () => gleich(f([i(550, 660)], [], { dauer: 30, raster: 20, puffer: 0 }), [560, 580, 600, 620]));
+t('angrenzende Arbeitszeiten verschmelzen', () => gleich(f([i(600, 660), i(540, 600)], [], { dauer: 90, raster: 30, puffer: 0 }), [540, 570]));
+t('ueberlappende Arbeitszeiten ohne Duplikate', () => gleich(f([i(540, 640), i(560, 600), i(600, 660)], [], { dauer: 60, raster: 30, puffer: 0 }), [540, 570, 600]));
+t('Pause trennt', () => gleich(f([i(780, 840), i(540, 600)], [], { dauer: 60, raster: 30, puffer: 0 }), [540, 780]));
+t('Belegung ausserhalb der Arbeitszeit wirkt ueber den Puffer', () => gleich(f([i(540, 660)], [i(500, 535)], { dauer: 30, raster: 30, puffer: 10 }), [570, 600, 630]));
+t('leere Intervalle ignorieren', () => gleich(f([i(540, 600), i(700, 650)], [i(570, 570), i(590, 560)], { dauer: 60, raster: 60, puffer: 10 }), [540]));
+t('Eingaben bleiben unveraendert', () => { const a = [i(600, 700), i(540, 620)], b = [i(650, 660), i(540, 550)], k = JSON.stringify([a, b]); f(a, b, { dauer: 30, raster: 15, puffer: 5 }); gleich(JSON.stringify([a, b]), k); });
+los();

@@ -1,0 +1,554 @@
+We need to write a TS file (Node 26, runs natively — type stripping) exporting `serientermine`. Use Intl.DateTimeFormat to get timezone offsets, no external libs.
+
+Approach: We need to find, for a given local wall-clock date+time in a timezone, the UTC instant. Use standard technique: guess UTC = local interpreted as UTC, get offset at that time via Intl, adjust, iterate a couple times.
+
+Then handle DST gaps: if the wall time doesn't exist (spring forward), shift forward by the gap length. Detect gap: compute the offset before/after. Standard method: candidate wall time W. Let offsetAt guess. Actually let's define:
+
+- `offsetAt(utcMs)` returns offset in ms for that instant.
+- For local time W (as UTC pseudo-ms): let t0 = W - offsetAt(W). Then compute offset at t0 = o0. Check if W - o0 === t0? If yes, t0 is consistent → valid.
+- Gap: t1 = W - offsetAt(W + something)... Standard: if the result t0 maps back to a different local time, gap. Simpler: compute offset before transition and after transition using dates.
+
+Robust approach: compute offset at W-as-UTC (o_pre) and offset at W + 24h as UTC... hmm, offsets change at transitions which are small. Let's do: candidate = W - o where o = offsetAt(W). Then localAt(candidate) — if localAt(candidate) != W, then W doesn't exist (gap) and the shifted result: shift forward by gap length. The spec: "02:30 in Berlin on 2026-03-29 becomes 03:30 local" — i.e., gap length 1h, shift forward by gap. So result = W + gapLen (as local wall time), then convert that to UTC properly.
+
+Compute gap length: for a nonexistent time, gap = o_after - o_before where before/after offsets. Simple: offset at W-as-UTC gives offset in effect at UTC instant W; offset at W - something... Let's think: Berlin transition at 01:00 UTC on 2026-03-29 (offset +1 before → +2 after). Local nonexistent 02:00-03:00.
+
+Take W = 02:30 as UTC pseudo ms = 2026-03-29T02:30Z. offsetAt(that) = offset at 02:30 UTC = +2 (after transition, transition was 01:00 UTC). o = 2h. candidate = W - o = 00:30 UTC. localAt(00:30 UTC) = 01:30 local (offset +1). ≠ 02:30. Gap exists. Gap length = difference between o_before and o_after = o_at_candidate? offset at 00:30 UTC = +1, offset at 02:30 UTC = +2. gap = 1h. Result local = 02:30 + 1h = 03:30 local. Then convert 03:30 local → UTC: exists (+2) → 01:30 UTC. Correct.
+
+Ambiguous: earlier time wins. W=02:30 on 2026-10-25 (Berlin fall back at 03:00 local → 01:00 UTC, offset +2→+1). W as UTC = 02:30Z, offset at 02:30Z = +2 (transition at 01:00 UTC) → candidate = 00:30 UTC → local = 02:30 (offset +2 at 00:30 UTC) → equal, so consistent, use it. That's the earlier one. Good — the "first guess with offset at W" heuristic gives earlier. Let's double check: localAt(00:30Z)=02:30 CEST yes. So candidate = 00:30Z which is the earlier instant. Good.
+
+But is the heuristic always right for gaps? Consider gap where candidate lands after transition... generally candidate = W - o(W). If W in gap, o(W) is the offset of the instant W-as-UTC which may be before or after transition. It works as shown. Edge: gap of 24h+? rare, ignore.
+
+Better approach for gap length: gap = offsetAfter - offsetBefore. Compute using candidate and a probe: offsetAt(candidate) = o_c (before transition typically), o_w = offsetAt(W). gap = o_w - o_c. In example: 2 - 1 = 1h. Good. But if candidate is after transition too? For gap times, candidate is before by construction typically. Use gap = o_w - o_c and if negative use abs? Keep simple but robust: compute offset before and after via candidate and candidate+some large delta? Let's just do: result wall = W + (o_w - o_c). Then resolve that wall time recursively (finite: 02:30+1h=03:30 exists).
+
+Hmm, careful: for a gap, o_w - o_c could be computed differently. Alternative more robust: binary search over the transition. Keep it simple.
+
+Now offsetAt implementation without libs: use Intl.DateTimeFormat with timeZone, hourCycle 'h23', format to parts, compute local components, then offset = localUTC - actualUTC. Standard:
+
+```ts
+function offsetMs(epochMs: number, tz: string): number {
+  const dtf = getDtf(tz);
+  const parts = dtf.formatToParts(new Date(epochMs));
+  // extract y,m,d,h,H,i,s
+  ...
+  const asUTC = Date.UTC(y, m-1, d, h, i, s);
+  return asUTC - (epochMs - epochMs % 1000) ... 
+```
+Careful: asUTC - epochMs rounded: offset = asUTC - epochMs (since epochMs includes ms; use Math.floor). Actually offset = asUTC - epochMs gives offset minus ms. Use epochMs with ms truncated: epochSec = Math.floor(epochMs/1000)*1000; offset = asUTC - epochSec. Good.
+
+Format parts: need year, month, day, hour, minute, second with era handling? Use 'numeric' for all and handle era? Dates far away fine. Also year could be negative for BCE — ignore.
+
+Format: month: '2-digit', day:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'.
+
+Caching DTF instances in a Map.
+
+Then generating series: start date local, plus k*intervallWochen*7 days. Adding days to a date: use UTC arithmetic on the local date components (as pseudo-UTC ms), then format back to Y-M-D string. Then compute local wall time W = Date.UTC(y,m,d,hh,mm,0). Resolve to UTC instant via the gap/ambiguity algorithm. Exclude exceptions: exceptions are local dates that fall out; those series occurrences with matching local date are dropped (and count of anzahl is "before exceptions"). So generate `anzahl` dates, filter out those whose local date is in exceptions.
+
+Wait: "Zahl der Termine vor Abzug der Ausnahmen" — yes, anzahl occurrences generated, then remove exceptions.
+
+Local date arithmetic: day index = Math.floor(Date.UTC(y,m-1,d)/86400000) + k*7*interval. Then convert back.
+
+Date.UTC with year < 100 maps to 1900+; handle by setUTCFullYear. Use a helper to build ms: 
+
+```ts
+function utcMs(y,m,d,hh,mi): number {
+  const dt = new Date(0);
+  dt.setUTCFullYear(y, m-1, d);
+  dt.setUTCHours(hh, mi, 0, 0);
+  return dt.getTime();
+}
+```
+And decompose similarly with getUTCFullYear etc.
+
+Now also "Ergebnis darf nicht von der Zeitzone des Rechners abhängen" — we use UTC arithmetic only, and Intl for tz. Good. Also Date.parse on strings — avoid (it's UTC for date-time without Z... 'JJJJ-MM-TT' is date-only → UTC per spec, actually date-only is UTC in ES2016+). But we avoid parsing anyway.
+
+Exceptions: list of local dates. Filter.
+
+Let me write resolution:
+
+```ts
+function resolveLocal(yyyy,mm,dd,hh,mi,tz, cache): number {
+  const wall = utcMs(yyyy,mm,dd,hh,mi); // pseudo
+  const o1 = offsetMs(wall, tz);
+  let cand = wall - o1;
+  const o2 = offsetMs(cand, tz);
+  if (o1 === o2) return cand;
+  // gap (or extreme weirdness) -> shift by gap length
+  const shifted = wall + (o1 - o2);
+  // resolve shifted; guard recursion
+  return resolveLocalParts...
+}
+```
+Hmm but if o1 !== o2 and o1 - o2... For gap: o1=+2,o2=+1 → shifted = wall+1h. Good. For ambiguity case where heuristic picked wrong? Let's check: could o1 !== o2 in fall-back ambiguity with our first guess? We checked candidate was earlier and consistent. Let me double check general: fall back, e.g., Berlin 2026-10-25, W=02:30. offsetAt(02:30Z): transition at 01:00 UTC (03:00 local →02:00). At 02:30Z, offset = +1 (after transition). So o1 = +1! candidate = 01:30Z → localAt = 02:30 CET (after transition) → consistent → return 01:30Z. Is that the earlier? The two instants for 02:30 local: 00:30Z (CEST) and 01:30Z (CET). Earlier = 00:30Z. Our answer 01:30Z is the later. ✗
+
+Hmm, I made an error earlier. Let's recompute: offset before transition = +2, transition at 01:00 UTC = 03:00 CEST → 02:00 CET. At 00:30Z offset +2 → local 02:30 CEST. At 01:30Z offset +1 → local 02:30 CET. W=02:30 as pseudo-UTC 02:30Z: offset there = +1 → candidate 01:30Z = later. So heuristic gives later, violating "earlier".
+
+So need explicit handling: for ambiguity, try candidate with smaller offset first. Standard approach: compute t1 = W - o_before, t2 = W - o_after; pick the one whose local matches; if both match, pick earlier (smaller offset = ... ). Let's do a cleaner approach: determine offset candidates from nearby.
+
+Robust algorithm:
+1. Find offset o_a = offsetMs(wall) (using pseudo-UTC), o_b = offsetMs(wall - 24h?) Hmm.
+
+Better: compute offset before and after by probing a window. Let's do:
+
+Let wall = pseudo UTC ms.
+- probe candidates: offsets at wall-26h..? Simpler: gather offsets at wall, wall - 12h, wall + 12h, ... Actually the transitions relevant are within ±~1 day of the wall pseudo-time.
+
+Simplest reliable method: binary search / linear check:
+Compute o1 = offsetAt(wall). o2 = offsetAt(wall + 24h*? ) ... 
+
+Alternative clean approach: try candidate = wall - o1; if localAt(candidate) === wall → done? That failed for ambiguity (gives later). Actually does localAt(01:30Z) = 02:30 = wall, yes matched but it's the later one. So need to prefer earlier: also try candidate2 = wall - o2 where o2 = offset at a slightly earlier probe, e.g. offsetAt(wall - 6h)? At wall - 6h = 2026-10-24T20:30Z offset +2 → candidate2 = wall - 2h = 00:30Z → localAt(00:30Z) = 02:30 ✓ earlier. So choose the earlier valid candidate.
+
+Let me design: offsets at a set of probe times: wall, wall-24h, wall+24h? Hmm. Let's define:
+
+```
+function resolve(wallMs, tz): number {
+  const offsets = unique(offsetsAt(wallMs), offsetAt(wallMs - 864e5), offsetAt(wallMs + 864e5)) // maybe plus -3h,+3h
+  const candidates = offsets.map(o => wallMs - o).filter(t => localEquals(t, wallMs)).sort ascending
+  if candidates.length: return candidates[0]
+  // gap: shift
+}
+```
+Hmm, but for gap the wall might not match any candidate. Gap example: W=02:30 pseudo (2026-03-29). offsets at wall (02:30Z) = +2; at wall-24h = 02:30Z on 28th = +1; at wall+24h = +2. So offsets {+1,+2}. Candidates: 02:30Z-2h = 00:30Z → local 01:30 ✗; 00:30Z - 1h = 01:30Z → local 03:30 ✗. No match → gap. Gap length = difference between the two offsets = 1h → shifted wall = 03:30 → resolve → 01:30Z ✓.
+
+But which offset diff? If offsets has two values, gap = max - min (assuming forward shift). For a 1h spring forward, +1→+2, gap = 1h. Fine. What if the local wall time is far from any transition but there happen to be two offsets within ±24h probes (e.g., a transition occurred within the day before, unrelated)? Example: normal day after spring forward: 2026-03-30 12:00 local. wall = 12:00Z pseudo. offsetAt(wall) = +2. offsetAt(wall-24h)=2026-03-29T12:00Z = +2. offsetAt(wall+24h) = +2. So single offset → fine.
+
+Example: 2026-03-29 00:30 local (before transition, exists). wall=00:30Z. offsetAt(00:30Z)=+1 (transition 01:00Z). candidate = 00:30Z-1h = 2026-03-28T23:30Z → local 00:30 ✓. Also probe offsets: at wall-24h = 28th 00:30Z = +1; wall+24h = 29th 00:30Z = +1. Single. Good.
+
+Example 2026-03-29 03:30 local (exists after). wall=03:30Z → offset +2 → candidate 01:30Z → local 03:30 ✓. probes: wall-24h (28th 03:30Z) = +1! So offsets {+2, +1}. Candidates: 03:30Z-2h=01:30Z → local 03:30 ✓ (valid); 03:30Z-1h = 02:30Z → localAt(02:30Z)=04:30 ✗. So candidates=[01:30Z] → correct, no gap. Good, filtering by validity saves us. But careful: the filter must accept valid ones only. Good.
+
+Danger case: ambiguity plus another transition in the ±24h probes leading to spurious gap? Unlikely for realistic zones. Also potential case where an extra valid candidate that's earlier but not the "intended" one? Two distinct offsets both giving same local time means genuine ambiguity (same wall time twice) — picking earlier is right.
+
+Hmm, but a subtle issue: could candidates include a spurious match with different offset far away? Fine.
+
+Probe range: use wall, wall-36h, wall+36h maybe, plus also consider transitions could be up to... transitions are at most 2h-ish from local time typically, but for zones with transitions at odd hours (e.g., Lord Howe 30min, or Pacific/Apia skipping a day!). Apia 2011-12-30 skipped entirely — a whole day nonexistent. Our gap handling: shift by 24h → would that resolve? Local 2011-12-30 12:00 in Pacific/Apia doesn't exist. offsets probe: wall = 12:00Z on 30 Dec. Real offsets: before Apia change = -11 (DT), after = +13. offsetAt(12:00Z 30 Dec 2011): the transition instant was 2011-12-29T23:00Z? Let's not worry; gaps of 24h shift forward by 24h and then resolve; result would be next existing day... spec says "um die Länge der Lücke nach hinten verschoben" so consistent.
+
+Also I should make probes cover enough: for a 24h gap, wall-36h probe might be in same offset or previous... Let's use probes at wall, wall-30h, wall+30h — but if gap is 24h, offsets within window still likely captured. Whatever; edge case not required.
+
+Actually a cleaner, more principled approach: find offset as a function of wall time by using the fact that offsetAt(instant) is monotone-ish. Let me just also include probe offsets at wall ± 12h, ±26h. Let's keep {wall-30h, wall-12h, wall, wall+12h, wall+30h}? More probes = more spurious candidates but filter handles it. Hmm, risk: spurious extra valid candidate earlier than the true one? A valid candidate means localAt(t) === wall exactly. If two valid instants exist, genuine ambiguity. So no risk of being wrong, only ambiguity → earliest is per spec. 
+
+But there's a subtlety: if gap > span of probes we might get two offsets but no valid candidate, and gap computed as max-min might be less than the true gap → then the shifted wall might still be in the gap → need loop. Let's implement resolve with recursion limited: if after shifting the shifted wall still doesn't resolve, shift again by... Actually simpler: for gap, compute the shift as difference between offsets in effect immediately before and after the wall time. Better: find transition by scanning: we know local time doesn't exist. Alternative approach for gap: the result should be the instant when the clock first passes that wall time, i.e., the first instant t such that localAt(t) >= wall... which equals: after transition, local time jumps from 01:59:59 to 03:00. The instant corresponding to shifted wall 03:30 is exactly the instant when clock shows 03:30. So the "shift forward by gap" = the instant where the wall clock equals the shifted time. Equivalent to: result = first t ≥ transition where localAt(t) === shifted wall. 
+
+Simplest implementation with a loop: try candidates; if none valid, gap: pick the offset difference between two probes near the transition. Let's implement gap shift as follows: find the transition instant by binary search between the smallest and largest probe instants where offset changes; then gap = after - before; shifted wall = wall + gap; recurse (with depth guard, max ~5). That's fine and handles the day-skip case (24h shift → 31 Dec 12:00 exists? after skip, Apia local jumps from 23:59 on 29 Dec to 00:00 on 31 Dec. So wall 30 Dec 12:00 + 24h = 31 Dec 12:00 exists ✓).
+
+Let me just do a simpler robust loop:
+
+```
+function resolveWall(wallMs, tz): number {
+  const offs = probeOffsets(wallMs, tz); // unique array
+  const cands = offs.map(o => wallMs - o).filter(t => localEquals(t, wallMs, tz)).sort((a,b)=>a-b);
+  if (cands.length) return cands[0];
+  // gap
+  const sortedOff = [...offs].sort((a,b)=>a-b);
+  const gap = sortedOff[sortedOff.length-1] - sortedOff[0];
+  return resolveWall(wallMs + gap, tz) // recursion; guard depth
+}
+```
+Hmm, if gap computed is smaller than actual (multiple transitions?) recursion still progresses forward. But possible infinite loop if offset diff repeats. Add depth limit 10 and throw? Or better: for gap, do a binary search for the transition to compute exact gap. Let me do:
+
+For gap case: we know the wall time is in a gap. The gap's before/after offsets: we can find them via searching instants: the transition instant T is somewhere near wall - minOff .. wall - maxOff region. Let's compute lo = wallMs - maxOff, hi = wallMs - minOff (candidate region). Find T by binary search on [lo - 86400000, hi + 86400000] where offset changes. Actually offset as function of instant is nondecreasing mostly (except fall-back zones... offsets are monotone non-decreasing over history, mostly). Binary search for the last instant with minOff within [lo-86400000, hi+86400000] gives T; gap = offsetAfter(T) - offsetBefore(T). Simpler: gap = offsetAt(hi + something) ... 
+
+Let's simplify: after the failed attempt, compute off_before = offsetAt(lo - 1) hmm.
+
+Honestly, keep it pragmatic: gap = maxOff - minOff where offsets are from probes; but ensure probes span enough. For a transition, the two relevant offsets are o_before (in effect before T) and o_after. wall pseudo-time is inside the gap so wall is between T+o_before and T+o_after (wall = local time). Instant region: T = wall - o for some o. Probing instants at wall-30h and wall+30h — since |wall - T| ≤ ~ a few hours typically plus offsets ≤ 26h... hmm offsets can be up to +14h. Let's reason: T is the transition, wall - T = o_before + gap_len ∈ [o_before, o_before+gap]. |o| ≤ 14h, gap ≤ 1h (or 24h for Apia). So |wall - T| ≤ 15h + 24h = 39h. And offsetAt(T - ε) = o_before, offsetAt(T + ε) = o_after. Probe at wall+30h: is it ≥ T? wall - T could be up to 15h (normal DST) so wall+30h > T for sure. Is wall+30h before the *next* transition? Next transition typically months away. So offsetAt(wall+30h) = o_after (assuming no other transition within 30h after wall). Probe at wall-30h: is it < T? T - wall ≥ -15h... hmm T could be after wall? If o_before negative and gap... T = wall - o_before - gap. With o_before = -11 (Apia DT): T = wall + 11h + 24h = wall + 35h. Then wall-30h probe = before transition ✓ (in DT). And wall+30h is still before T → o = -11 too. So offsets = {-11} only, no gap detected! Bad for Apia.
+
+To be safe, use wider probes: ±72h? Risk: picking up other transitions causing spurious offsets — but filtered by validity, and gap detection uses... hmm if gap detection uses max-min over probes spanning other transitions, gap could be wrong.
+
+Better approach for gap: find the transition precisely. Let me implement a proper approach:
+
+Compute o0 = offsetAt(wall) (probe at pseudo-instant wall). Then check validity: t = wall - o0; if localAt(t) === wall → resolved (this handles both normal and, with care, ambiguity). Let's handle ambiguity: for fall-back, we found heuristic gives the later one when wall's pseudo-offset is the post-transition offset. Let's check both: tA = wall - offsetAt(wall), and also tB = wall - offsetAt(wall - 24h)? Hmm.
+
+Cleaner general algorithm — "find the smallest instant t ≥ wall - maxOff... " Let's do this: define the search interval of instants that could map to wall: [wall - 14h - 1day, wall + 14h + 1day] i.e. wall ± 38h... Actually offsets range is [-12h, +14h] historically. Use wall - 15h - 24h? Let's set lo = wall - 40h, hi = wall + 40h and scan the offset function at, say, 5-minute... too heavy. But we can be smart: offset changes only at transitions; the number of valid candidates ≤ 2 (or more in weird zones like Cuba? no). Let's do:
+
+Algorithm:
+1. candidates from offsets at several probes spanning ±30h: offsets set.
+2. For each offset o in set (plus offsets just after/before), compute t = wall - o; check localAt(t)===wall; collect valid, sort.
+3. If valid → return first.
+4. Else (gap): find the transition T. We know T is in [lo, hi] where lo = wall - maxOff - 86400000, hi = wall - minOff + 86400000... hmm we want T where offset jumps. Use binary search over instants in [wall - 48h, wall + 48h]? But offsetAt at instants: is offset monotone non-decreasing in time? Yes (time zones only move forward, except Apia where date line... offset went -11 → +13? that's forward still; Kiribati? monotone forward generally; there were rare reversals? e.g., 2018 Samoa forward. Some zones reversed? Historically some zones changed both ways but recent era monotone). Assume monotone nondecreasing over the recent window. Then binary search for the smallest T with offsetAt(T) >= minOff+1 within [A,B] where A = wall-48h (offset oA) and B = wall+48h (offset oB). If oA === oB then... shouldn't happen for gap. gap = oB' - oA'? Actually gap length = offsetAfter - offsetBefore at the single transition = offsetAt(B) - offsetAt(A) if only one transition in between. Hmm but if two transitions in that window, wrong.
+
+Simplify to a linear/scan approach that's robust enough: scan for transitions in a window [wall - 40h, wall + 40h] using a coarse+binary search? Overkill.
+
+Pragmatic: Implement:
+- probeOffsets: collect offsets at {wall-36h, wall-12h, wall, wall+12h, wall+36h} — but also, to detect the gap for zones with big offsets, better use probes relative to *offset*: hmm.
+
+Alternative much simpler and robust idea: instead of guessing from wall, use a binary search over instants for the first instant whose local time ≥ wall... Let's think differently:
+
+Define localAt(t) via offset. The function local(t) = t + offset(t) is monotone non-decreasing (strictly increasing except during... actually during fall-back, local time goes back? No: local clock time = t + offset(t) as a real-valued function; during fall-back, offset decreases by 1h while t increases, so local(t) can decrease? Let's see Berlin: at 00:59Z local = 02:59 CEST; at 01:00Z offset +1 → local 02:00. So local decreases from 02:59 to 02:00. So local(t) is NOT monotone. Right — that's exactly the ambiguity. And it jumps up at spring forward: 00:59Z local 01:59 → 01:00Z local 03:00.
+
+So local(t) is piecewise with downward jumps at fall-back and upward jumps at spring-forward.
+
+We want: the first instant t such that... For non-existent time: the first t where local(t) >= targetWall. At spring forward, local jumps from 01:59 to 03:00; target 02:30 not hit; first t with local(t) ≥ 02:30 is T = 01:00Z where local = 03:00 ✓ → result 01:30Z. Correct! For existing times: first t with local(t) ≥ wall gives the earlier of the ambiguous pair? For fall-back at 01:00Z local goes 03:00→02:00. Target 02:30: local ≥ 02:30 first occurs at... before 01:00Z, local is ≥02:30 (e.g. at 00:30Z local=02:30). So the first t with local(t) ≥ wall would be way earlier — not what we want. So need care.
+
+OK so: find the transition nearest and handle. Let's implement a targeted search:
+
+```
+function resolveWall(wall, tz): {
+  // 1. Candidate set from offsets in a window around wall
+  const probes = [wall, wall - 24h, wall + 24h, wall - 48h, wall + 48h]
+  offs = unique(offsetAt(p))
+  valid = offs.map(o => wall - o).filter(t => localEquals(t, wall)) sorted asc
+  if valid.length return valid[0]
+  // gap: find transition T in window and compute gap
+  ...
+}
+```
+
+For the gap, let's find T by scanning instants over [wall - 60h, wall + 60h] at 1-hour steps? Actually offsetAt changes only at transition; find the transition via binary search on offsetAt monotonic within the window assuming monotone. Let's just do: A = wall - 60h, B = wall + 60h. oA = offsetAt(A), oB = offsetAt(B). Binary search for boundary where offsetAt crosses from oA to oB (if oA !== oB). Then gap = oB - oA if exactly one transition. If multiple transitions in the window... For a real gap at the wall time, at least one transition is the relevant one; window of ±60h containing only one transition is typical. Accept the approximation.
+
+Hmm, this is getting heavy for a coding answer. Perhaps simpler: since we only need it for reasonable zones, use this approach:
+
+1. Compute offsetBefore = offsetAt(wall - 12h) hmm.
+
+Let me reconsider. Maybe a cleaner formulation: 
+
+Given wall time W, consider the two "guesses": oBefore = offset at the instant corresponding to the *pre-transition* offset. Actually there is a neat trick: compute o1 = offsetAt(wall), and o2 = offsetAt(wall - o1)?? 
+
+Let me think about what identifies gap vs ambiguity robustly:
+- Ambiguity: exists o_lo (larger offset, = post... ) such that wall - o is valid for two distinct o values.
+- Gap: no valid o.
+
+And gap length = o_larger - o_smaller where o_smaller is offset in effect just before the gap, o_larger just after. We can find them by taking: oAfter = offsetAt(wall + gap-ish)... circular.
+
+Simplest concrete: candidate offsets from probes at wall ± 24h and wall ± 48h (5 probes). In the gap case with these probes, do we capture both o_before and o_after? Gap case Berlin: wall = 2026-03-29T02:30Z pseudo. T = 01:00Z. o_before = +1, o_after = +2. Probes: wall-48h = 27th 02:30Z → +1 ✓ captures o_before. wall+48h = 31st → +2 ✓. Great. Apia case: T = wall + 35h (if wall = 2011-12-30T12:00Z pseudo and T = 2011-12-31T00:00Z... let's verify: Samoa: offset before = -11 (Samoa Daylight Time? Actually Samoa used UTC-11 from 2011-01-01? Before skip: -11, after: +13). Transition instant = 2011-12-30T00:00 local... local jumped from 2011-12-30 00:00 to 2011-12-31 00:00? Actually the skip: 2011-12-29 23:59:59 (-11) → 2011-12-31 00:00 (+13). So T = 2011-12-30T11:00Z (since -11: 23:59 local on 29th = 2011-12-30T10:59Z... let's compute: local 2011-12-29T23:59 with offset -11 → UTC = 2011-12-30T10:59Z). After: local 2011-12-31T00:00 with +13 → UTC = 2011-12-30T11:00Z. So T = 2011-12-30T11:00Z. wall = 2011-12-30T12:00Z pseudo. wall - T = 1h. Probes wall-48h and wall+48h: offsetAt(wall+48h = 2012-01-01T12:00Z) = +13 ✓; offsetAt(wall-48h = 2011-12-28T12:00Z) = -11 ✓. So gap = 24h → shifted wall = 2011-12-31T12:00 → valid → resolve ✓. 
+
+So ±48h probes plus wall cover it. Since |wall - T| ≤ ~39h as computed, ±48h probes bracket T. But could a probe land after another transition (unlikely) or before... fine.
+
+Also need: in the non-gap case with a transition inside the probe window (e.g., wall time exists but is near a transition), the extra offsets produce candidates that fail validity filter → fine. But danger: extra offset o produces candidate that accidentally is valid but wrong? Valid means localAt(t) === wall. If two valid t exist, that's genuine ambiguity (or... two different offsets giving same wall time = two instants with same local time = ambiguity). So picking earliest is correct per spec. 
+
+Now, one more danger: what if a probe offset o yields candidate t that is valid but t is much earlier and there's a real gap? No—if a candidate is valid, the wall time exists at that instant; but if the wall time exists twice we want earliest. If wall time exists once but our filter finds two valid... contradiction. Fine.
+
+Another subtlety: the "gap" gap length computed as max(probe offsets) - min(probe offsets) — if window includes a transition unrelated to the gap? For a genuine gap, the relevant transition is inside; another transition in the ±48h window is extremely unlikely. Use max-min but also ensure the shifted time resolves: recursion with a depth guard, and if still failing, shift more. I'll implement recursion with a fallback: if the shifted wall doesn't resolve either (depth>0), we recurse; if depth limit reached, do binary search for transition. To keep the code reasonable, I'll implement a helper that finds the exact transition instant via binary search for the gap case and computes gap = offsetAfter - offsetBefore. That's precise and not too much code:
+
+```ts
+function gapLength(wall, tz): number {
+  const lo = wall - 48*3600e3, hi = wall + 48*3600e3;
+  const oLo = offsetAt(lo, tz), oHi = offsetAt(hi, tz);
+  // binary search for boundary where offset changes from oLo to oHi
+  let a = lo, b = hi;
+  while (b - a > 1000) {
+    const m = Math.floor((a + b) / 2);
+    if (offsetAt(m, tz) === oLo) a = m; else b = m;
+  }
+  return oHi - oLo; // assume monotone single change
+}
+```
+Hmm this assumes monotone. Then shifted = wall + gapLength. But if there are multiple transitions, oHi - oLo is the total change, not the gap containing wall. Acceptable? Eh. I think the max-min probe approach is simpler and adequate. Let's combine: use probes, and for gap use max-min; then recurse with depth guard up to, say, 5, and if it still fails throw an Error. Actually recursion depth: each recursion shifts forward by the gap; the shifted time should exist (the clock does reach that wall time eventually after the transition, unless another gap follows). Fine.
+
+Hmm, wait: there's an important subtlety with max-min in the gap case where probe window includes a transition making an offset outside range? max-min could overestimate. Let's instead compute gap precisely using this reasoning: we know the wall time W doesn't exist. The first instant after the transition where local time ≥ ... ugh.
+
+I'll go with a cleaner, self-contained algorithm using a "candidate + verification + transition search" that's precise:
+
+```ts
+const H = 3600e3, D = 86400e3;
+
+function offsetAt(t: number, tz: string, dtf): number { ... }
+
+function localEquals(t: number, wall: number, tz, dtf): boolean {
+  return (t + offsetAt(t, tz, dtf)) === wall;
+}
+
+function resolveWall(wall: number, tz: string): number {
+  const probes = [wall, wall - D, wall + D, wall - 2 * D, wall + 2 * D];
+  const offs: number[] = [];
+  for (const p of probes) { const o = offsetAt(p, tz); if (!offs.includes(o)) offs.push(o); }
+  const cands = offs
+    .map(o => wall - o)
+    .filter(t => localEquals(t, wall, tz))
+    .sort((a,b) => a - b);
+  if (cands.length > 0) return cands[0];
+  // Lücke (Sommerzeit): um die Lücke nach vorn schieben
+  const gap = Math.max(...offs) - Math.min(...offs);
+  const shifted = wall + gap;
+  if (shifted === wall) throw new Error(...);
+  return resolveWall(shifted, tz);  // potential infinite? guard
+}
+```
+Infinite recursion risk: if gap>0 then shifted > wall, and eventually... For a chain of gaps could be deep but bounded. Add a depth counter param default 0, max 10, else throw.
+
+Hmm, actually one more concern: the probes at wall ± 24h/48h: if there's a transition in between, then the "gap" computed as max-min might be for the wrong transition. For Berlin gap case: probes offsets: wall(02:30Z 29th)=+2, wall-D(28th 02:30Z)=+1, wall+D(30th)=+2, wall-2D(27th)=+1, wall+2D(31st)=+2. max=2,min=1 → gap=1h ✓.
+
+For fall-back case, candidates nonempty so we never reach gap code. Good.
+
+Now offsetAt via Intl:
+
+```ts
+const dtfCache = new Map<string, Intl.DateTimeFormat>();
+function parts(tz: string, t: number): {y,m,d,hh,mi,ss} {
+  let f = dtfCache.get(tz);
+  if (!f) { f = new Intl.DateTimeFormat('en-US', {timeZone: tz, hourCycle:'h23', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'}); dtfCache.set(tz,f); }
+  ...
+}
+```
+Careful: 'en-US' with hourCycle h23 — hour '2-digit' might give "24"? With hourCycle h23 it's 00-23. Fine. Also en-US date format gives month/day/year parts separately — parsing parts by type works regardless of locale ordering. Use 'en-CA'? Doesn't matter since we use parts. But 'en-US' with hourCycle h23 might produce hour "24" for midnight in some engines? Using hourCycle: 'h23' should force 0-23. Safer: use 'de-DE' or 'en-GB'... I'll use 'en-US' with explicit hourCycle h23, and handle h===24 → 0 defensively. Actually there was a known bug where en-US with hour12:false gives 24 for hour. With hourCycle:'h23' specified it's fine. I'll add defensive `% 24`.
+
+Validate tz: throw if invalid (Intl constructor throws RangeError anyway).
+
+Now the series generation:
+
+```ts
+export function serientermine(s) {
+  const tz = s.zeitzone;
+  // validate & normalize
+  const {y,m,d} = parseDate(s.startDatum);
+  const {hh,mi} = parseTime(s.uhrzeit);
+  const ausnahmen = new Set(s.ausnahmen ?? []);
+  const start = dateToDays(y,m,d);
+  const step = 7 * Math.trunc(s.intervallWochen);  // validate >0
+  const out: string[] = [];
+  for (let k = 0; k < s.anzahl; k++) {
+    const day = start + k*step;
+    const [yy,mm,dd] = daysToDate(day);
+    // skip if exception
+    const iso = formatDate(yy,mm,dd);
+    if (ausnahmen.has(iso)) continue;
+    const wall = Date.UTC-ish...
+    const t = resolveWall(wall, tz);
+    out.push(new Date(t).toISOString());
+  }
+  return out;
+}
+```
+Wait — exceptions: should the exception skip reduce the count of subsequent dates? "anzahl: Zahl der Termine vor Abzug der Ausnahmen" → generate anzahl, remove exceptions. Yes as implemented.
+
+Date to days: use a helper with setUTCFullYear to avoid the 1900 pitfall:
+
+```ts
+function daysFrom civil: 
+function civilToDays(y, m, d): number {
+  // days since epoch
+}
+```
+Simplest: use Date.UTC for years 1000-9999 fine, but let's write robustly:
+
+```ts
+function utcDays(y: number, mo: number, d: number): number {
+  const dt = new Date(0);
+  dt.setUTCFullYear(y, mo - 1, d);
+  dt.setUTCHours(0,0,0,0);
+  return Math.round(dt.getTime() / D);
+}
+function daysToCivil(days: number): [number,number,number] {
+  const dt = new Date(days * D);
+  return [dt.getUTCFullYear(), dt.getUTCMonth()+1, dt.getUTCDate()];
+}
+```
+Good, no dependence on host TZ (setUTC/getUTC).
+
+wall = pseudo-UTC ms of local date+time: use the same technique:
+```ts
+function wallMs(y,mo,d,hh,mi) { const dt=new Date(0); dt.setUTCFullYear(y,mo-1,d); dt.setUTCHours(hh,mi,0,0); return dt.getTime(); }
+```
+And localEquals compares t + offset to wall ✓ (both are pseudo-UTC ms).
+
+Note: offset in ms, offsetAt returns ms.
+
+offsetAt implementation:
+```ts
+function offsetAt(t: number, tz: string): number {
+  const dt = new Date(Math.floor(t / 1000) * 1000);
+  const parts = formatterFor(tz).formatToParts(dt);
+  let y=0,mo=0,d=0,h=0,mi=0,se=0;
+  for (const p of parts) { switch(p.type){ case 'year': y=+p.value; break; ... } }
+  const asUtc = wallMs(y,mo,d,h,mi) + se*1000;
+  return asUtc - Math.floor(t/1000)*1000;
+}
+```
+Careful with era/BC — ignore. Also 'year' might be like "2026" — fine; with 'numeric' for negative years gives "BCE"? Ignore.
+
+Also possible: year part could be "2026" but some locales give era. We use format with year:'numeric' only.
+
+Potential issue: `Intl.DateTimeFormat` with hourCycle 'h23' and hour '2-digit' — I'm fairly confident it yields "00".."23".
+
+Validation of inputs: parse strings with regex; throw TypeError/RangeError on bad. Also validate intervallWochen ≥ 1 integer, anzahl ≥ 0.
+
+Let me also consider: does the exception comparison need to handle multiple series occurrences on the same date? Fine.
+
+Now also consider DST: series weekly across DST — since we re-resolve wall time each occurrence, it's handled: e.g., 10:30 stays 10:30 local, UTC shifts. ✓
+
+Let me write the final code with comments in German.
+
+One more consideration about `Intl.DateTimeFormat.formatToParts` and the `hourCycle` option combined with `hour: '2-digit'`: yes valid.
+
+Also caching formatters in a module-level Map.
+
+Let me write:
+
+```ts
+// serientermine.ts
+// Wöchentliche Serientermine mit Ortszeit-Semantik, ohne externe Bibliotheken.
+
+type Zelle = { j: number; m: number; t: number };  // hmm naming
+
+const STUNNE = 3_600_000;
+const TAGE = 86_400_000;
+
+interface ... // interfaces are fine? "nur entfernbare Typ-Syntax" – interfaces are erasable? Yes, `interface` declarations are type-only and strippable. But type alias with object is fine too. Avoid enums/namespaces/parameter properties. Interfaces are OK (type-stripping removes them). Actually Node's type stripping (amaro/swc) supports interfaces fine. I'll use type aliases to be safe... interfaces are erasable, fine either way. I'll use `type` for simplicity.
+
+function formatter(f: Map<string, Intl.DateTimeFormat>, tz: string)
+```
+
+Let me write final code.
+
+```ts
+/** IANA-Zeitzone -> gecachter DateTimeFormat */
+const formatCache = new Map<string, Intl.DateTimeFormat>();
+
+function formatterFür(zeitzone: string): Intl.DateTimeFormat {
+  const existierend = formatCache.get(zeitzone);
+  if (existierend) return existierend;
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: zeitzone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  formatCache.set(zeitzone, fmt);
+  return fmt;
+}
+```
+
+Hmm, `Intl.DateTimeFormat` valid timeZone throws RangeError if invalid → good, we let it propagate (wrap with a nicer message maybe).
+
+```ts
+function zivilAusUTC(t: number, zeitzone: string): { j, m, tg, h, mi, s } 
+```
+
+Write offset:
+
+```ts
+function zeitversatz(t: number, zeitzone: string): number {
+  const sek = Math.floor(t / 1000) * 1000;
+  const fmt = formatterFür(zeitzone);
+  let j = 0, m = 1, tg = 1, h = 0, mi = 0, s = 0;
+  for (const teil of fmt.formatToParts(new Date(sek))) {
+    switch (teil.type) {
+      case 'year': j = Number(teil.value); break;
+      case 'month': m = Number(teil.value); break;
+      case 'day': tg = Number(teil.value); break;
+      case 'hour': h = Number(teil.value) % 24; break;
+      case 'minute': mi = Number(teil.value); break;
+      case 'second': s = Number(teil.value); break;
+      default: break;
+    }
+  }
+  return zivilAlsUtc(j, m, tg, h, mi, s) - sek;
+}
+
+function zivilAlsUtc(j,m,tg,h,mi,s = 0): number {
+  const d = new Date(0);
+  d.setUTCFullYear(j, m - 1, tg);
+  d.setUTCHours(h, mi, s, 0);
+  return d.getTime();
+}
+```
+
+resolve:
+
+```ts
+const PROBEN = [0, -TAGE, TAGE, -2*TAGE, 2*TAGE];
+
+function loesungszeit(wall: number, zeitzone: string, tiefe = 0): number {
+  const vers: number[] = [];
+  for (const p of PROBEN) {
+    const v = zeitversatz(wall + p, zeitzone);
+    if (!vers.includes(v)) vers.push(v);
+  }
+  const kandidaten: number[] = [];
+  for (const v of vers) {
+    const t = wall - v;
+    if (t + zeitversatz(t, zeitzone) === wall) kandidaten.push(t);
+  }
+  if (kandidaten.length > 0) return Math.min(...kandidaten);
+  if (tiefe >= 8) throw new Error('...');
+  const max = Math.max(...vers), min = Math.min(...vers);
+  return loesungszeit(wall + (max - min), zeitzone, tiefe + 1);
+}
+```
+
+Wait, subtlety in the gap case: `vers` may include an offset that makes candidate valid... handled. But also careful: in gap case with tiefe, we shift; ok.
+
+Hmm, another subtlety: what if the gap length computed from max-min is wrong because the probe window caught two transitions and the max-min is bigger than the actual gap, then shifted time might be valid but wrong? E.g., a gap of 1h where probes catch a 1h spring forward and nothing else — fine.
+
+Potential issue: a timezone where the probe at wall±48h hits another gap... ignore.
+
+Now also: what about the case where wall time is ambiguous AND there is a transition such that probes give 3 offsets, one of which yields a valid candidate that's earlier than intended? E.g. a fall-back and then a normal day; candidates valid = the two ambiguous instants; earliest = correct.
+
+Now the main function with parsing:
+
+```ts
+const MUSTER_DATUM = /^(\d{4})-(\d{2})-(\d{2})$/;
+const MUSTER_UHRZEIT = /^(\d{2}):(\d{2})$/;
+
+export function serientermine(s: {...}): string[] {
+  const mD = MUSTER_DATUM.exec(s.startDatum);
+  if (!mD) throw new TypeError(`startDatum erwartet 'JJJJ-MM-TT', erhalten: ${s.startDatum}`);
+  const mU = MUSTER_UHRZEIT.exec(s.uhrzeit);
+  if (!mU) throw new TypeError(...);
+  const zeitzone = s.zeitzone;
+  if (typeof zeitzone !== 'string' || zeitzone.length === 0) throw new TypeError(...);
+  // formatter wirft RangeError bei unbekannter Zeitzone
+  formatterFür(zeitzone);
+  if (!Number.isInteger(s.intervallWochen) || s.intervallWochen < 1) throw new RangeError(...)
+  if (!Number.isInteger(s.anzahl) || s.anzahl < 0) throw new RangeError(...)
+  
+  const j = Number(mD[1]), mo = Number(mD[2]), tg = Number(mD[3]);
+  const h = Number(mU[1]), mi = Number(mU[2]);
+  if (mo < 1 || mo > 12 || tg < 1 || tg > 31 || h > 23 || mi > 59) throw new RangeError(...)
+  // Tagesnummer des Ortsdatums (unabhängig von der Rechnerzeitzone)
+  const start = Math.round(zivilAlsUtc(j, mo, tg, 0, 0) / TAGE);
+  const schritt = 7 * s.intervallWochen;
+  const ausnahmen = new Set(s.ausnahmen ?? []);
+  const wallBase = zivilAlsUtc(j, mo, tg, h, mi);
+  const ergebnis: string[] = [];
+  for (let i = 0; i < s.anzahl; i++) {
+    const tag = start + i * schritt;
+    const dt = new Date(tag * TAGE);
+    const jj = dt.getUTCFullYear(), mm = dt.getUTCMonth()+1, tt = dt.getUTCDate();
+    const ort = `${String(jj).padStart(4,'0')}-${...}-${...}`;
+    if (ausnahmen.has(ort)) continue;
+    const wall = wallBase + i*schritt*TAGE; // careful: wall computed by adding days to wall base — DST-independent since it's pseudo-UTC
+    ergebnis.push(new Date(loesungszeit(wall, zeitzone)).toISOString());
+  }
+  return ergebnis;
+}
+```
+Nice: wall = wallBase + i*schritt*TAGE is correct because pseudo-UTC arithmetic; and adding days to the wall keeps the same local clock time (since we add exact 24h in pseudo-UTC = same civil time). But careful: for the exception date string, I derive it from `tag` civil decomposition — consistent. Actually simpler: derive wall from day: wall = zivilAlsUtc(jj, mm, tt, h, mi). Both equal. I'll use zivilAlsUtc for clarity/correctness (avoids issues if wallBase near year boundaries — no issue, but use the decomposition anyway).
+
+Also exceptions might have time? No, they're dates.
+
+Note: `Math.round` for negative/zero — fine.
+
+One thing: `new Date(tag*TAGE)` where tag is days since epoch; for years < 1970 negative values work fine with setUTCFullYear? new Date(negative ms) then getUTCFullYear works ✓.
+
+Also should the result include only exceptions removed, and if a date in ausnahmen doesn't correspond to a series date, ignore.
+
+Also potential: ausnahmen entries could have times? No.
+
+Let me double-check the Berlin example: start 2026-03-29 02:30 Europe/Berlin, intervall 1, anzahl 3.
+- i=0: wall = 2026-03-29T02:30Z pseudo. probes: offsetAt(29th 02:30Z): transition at 2026-03-29T01:00Z (02:00→03:00 local). At 02:30Z offset = +2. wall-24h = 28th 02:30Z → +1. wall+24h = 30th 02:30Z → +2. wall-48h=27th → +1. wall+48h=31st → +2. vers = [2,1]. candidates: 02:30Z-2h = 00:30Z → localAt(00:30Z) = 00:30Z+1h = 01:30 ≠ 02:30 ✗. 02:30Z-1h = 01:30Z → offsetAt(01:30Z) = +2 → local = 03:30 ≠ 02:30 ✗. No candidates → gap = 2-1 = 1h → wall = 03:30 → recurse: probes offsets: 29th 03:30Z → +2; 28th → +1; 30th → +2 ... candidates: 03:30Z-2h = 01:30Z → local = 03:30 ✓ ; 03:30Z-1h = 02:30Z → offsetAt = +2 → local 04:30 ✗. min = 01:30Z → ISO "2026-03-29T01:30:00.000Z" ✓ matches spec (03:30 local Berlin = 01:30 UTC).
+
+Fall-back check: 2026-10-25 02:30 Berlin: transition 01:00Z. wall=25th 02:30Z. offsetAt(25th 02:30Z) = +1 (after 01:00Z transition). probes: 24th 02:30Z = +2. vers=[1,2]. candidates: 02:30Z-1h = 01:30Z → offsetAt = +1 → local 02:30 ✓. 02:30Z-2h = 00:30Z → offsetAt(00:30Z) = +2 → local 02:30 ✓. Both valid → min = 00:30Z (earlier) ✓ per spec ("frühere Zeitpunkt").
+
+Great.
+
+Also verify a normal case: 2026-06-01 10:00 Berlin: offsetAt = +2; candidates 08:00Z → local 10:00 ✓ → "2026-06-01T08:00:00.000Z" ✓.
+
+Now, `Math.min(...kandidaten)` fine.
+
+One more: hour part `Number(teil.value) % 24` handles '24' weirdness.
+
+Edge: second may be missing? We requested it. Some engines output seconds ✓.
+
+Also for zones like 'Europe/Berlin' the 'en-US' formatter with hourCycle h23 — ok.
+
+Should I also handle `zeitzone` names like 'UTC'? Works.
+
+Let's also make sure the function doesn't depend on host TZ: Intl.DateTimeFormat with explicit timeZone ✓, all Date usage is setUTC*/getUTC* ✓.
+
+Also note: `new Date(t).toISOString()` requires t valid.
+
+Write final answer with a single code block, including maybe a small self-test? The requirement: full TS file with the function. I'll include just the function + helpers, maybe a brief doc comment. Maybe add optional demo behind `if (import.meta... )`? Node 26 native TS: `import.meta.filename` etc. Could add a check `if (process.argv[1] === import.meta.filename)` running examples — but "direkt in Node 26 ohne Übersetzung" — type stripping. Adding a self-test is nice but risky if they run tests importing the module; a guarded block is safe. I'll skip to keep it clean, or include a tiny guarded demo. I'll skip extra runtime stuff — just pure module. Actually a small demonstration could be useful but let's keep focused.
+
+Write it out.

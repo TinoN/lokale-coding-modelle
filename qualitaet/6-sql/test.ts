@@ -1,0 +1,17 @@
+import { DatabaseSync } from 'node:sqlite';
+import { t, gleich, los } from '../helfer.ts';
+import { sql } from './loesung.ts';
+const schema = `CREATE TABLE therapeut (id INTEGER PRIMARY KEY, name TEXT NOT NULL, aktiv INTEGER NOT NULL);
+CREATE TABLE termin (id INTEGER PRIMARY KEY, therapeut_id INTEGER NOT NULL, klient_id INTEGER NOT NULL, beginn TEXT NOT NULL, status TEXT NOT NULL);
+CREATE TABLE rechnung (id INTEGER PRIMARY KEY, termin_id INTEGER NOT NULL, betrag_cent INTEGER NOT NULL, storniert INTEGER NOT NULL);
+CREATE TABLE zahlung (id INTEGER PRIMARY KEY, rechnung_id INTEGER NOT NULL, betrag_cent INTEGER NOT NULL);`;
+const q = (daten: string) => { const db = new DatabaseSync(':memory:'); db.exec(schema + daten); return (db.prepare(sql).all() as any[]).map(r => [r.name, r.termine, r.klienten, r.umsatz_cent, r.bezahlt_cent, r.offen_cent]); };
+const T = `INSERT INTO therapeut VALUES (1,'Ada',1);`;
+t('Therapeut ohne Termine, inaktive fehlen', () => gleich(q(T + `INSERT INTO therapeut VALUES (2,'Bo',0);`), [['Ada', 0, 0, 0, 0, 0]]));
+t('Termine und verschiedene Klienten', () => gleich(q(T + `INSERT INTO termin VALUES (1,1,5,'2026-01-01 00:00','stattgefunden'),(2,1,5,'2026-12-31 23:30','stattgefunden'),(3,1,6,'2026-05-01 10:00','abgesagt'),(4,1,7,'2025-12-31 23:59','stattgefunden'),(5,1,8,'2027-01-01 00:00','stattgefunden');`), [['Ada', 2, 1, 0, 0, 0]]));
+t('mehrere Rechnungen und Zahlungen ohne Doppelzaehlung', () => gleich(q(T + `INSERT INTO termin VALUES (1,1,5,'2026-02-01 10:00','stattgefunden'),(2,1,6,'2026-02-02 10:00','stattgefunden'); INSERT INTO rechnung VALUES (1,1,10000,0),(2,1,10000,0),(3,2,5000,0); INSERT INTO zahlung VALUES (1,1,3000),(2,1,3000),(3,2,10000);`), [['Ada', 2, 2, 25000, 16000, 9000]]));
+t('Ueberzahlung gleicht nicht aus', () => gleich(q(T + `INSERT INTO termin VALUES (1,1,5,'2026-02-01 10:00','stattgefunden'); INSERT INTO rechnung VALUES (1,1,1000,0),(2,1,2000,0); INSERT INTO zahlung VALUES (1,1,1500);`), [['Ada', 1, 1, 3000, 1500, 2000]]));
+t('stornierte Rechnungen samt Zahlungen zaehlen nicht', () => gleich(q(T + `INSERT INTO termin VALUES (1,1,5,'2026-02-01 10:00','stattgefunden'); INSERT INTO rechnung VALUES (1,1,1000,1),(2,1,2000,0); INSERT INTO zahlung VALUES (1,1,1000);`), [['Ada', 1, 1, 2000, 0, 2000]]));
+t('Rechnungen zu abgesagten Terminen zaehlen nicht', () => gleich(q(T + `INSERT INTO termin VALUES (1,1,5,'2026-02-01 10:00','abgesagt'); INSERT INTO rechnung VALUES (1,1,1000,0); INSERT INTO zahlung VALUES (1,1,400);`), [['Ada', 0, 0, 0, 0, 0]]));
+t('Sortierung', () => gleich(q(`INSERT INTO therapeut VALUES (1,'Cem',1),(2,'Bo',1),(3,'Ada',1); INSERT INTO termin VALUES (1,1,5,'2026-02-01 10:00','stattgefunden'); INSERT INTO rechnung VALUES (1,1,1000,0);`).map(r => r[0]), ['Cem', 'Ada', 'Bo']));
+los();

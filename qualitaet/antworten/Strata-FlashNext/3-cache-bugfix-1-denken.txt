@@ -1,0 +1,363 @@
+Let me analyze the code and identify all the bugs based on the requirements:
+
+1. **TTL expiration check**: The current code uses `treffer.bis >= this.opt.jetzt()` which means at exactly `ttlMs` it's still valid. The requirement says "Nach genau `ttlMs` ist er abgelaufen" (after exactly `ttlMs` it's expired). So we need `>` instead of `>=`.
+
+2. **Falsy values not cached**: The check `treffer?.wert && ...` fails for falsy values like `null`, `undefined`, `0`, `false`, `''`. We need to check if the entry exists rather than checking the truthiness of `wert`. Should use `treffer !== undefined` or `this.werte.has(schluessel)`.
+
+3. **Concurrent requests**: The current code handles concurrent requests for the same key by checking `this.laufend.has(schluessel)`. But there's a problem: if `lade` throws synchronously, `this.lade(schluessel)` will throw before we can set it in `this.laufend`. So concurrent callers won't benefit from the error propagation. We need to wrap the synchronous call in a way that it always returns a promise (e.g., use `Promise.resolve().then(() => this.lade(schluessel))` or wrap in try/catch and convert to rejected promise).
+
+4. **Error not saved, next call reloads**: If loading fails, the error should be propagated to all waiters but not cached. The current code doesn't handle errors at all - if `lade` throws, the error propagates naturally but concurrent waiters might not get it properly if the synchronous throw happens before `this.laufend.set()`.
+
+5. **LRU eviction**: The current code uses `[...this.werte.keys()].pop()` which removes the **last** inserted key (LIFO), not the least recently used. We need proper LRU: on a cache hit, we should delete and re-insert the key (to move it to the end), and on eviction, we should delete the **first** key (which is the least recently used). Map preserves insertion order, so first key = least recently used.
+
+6. **`invalidate` behavior**: The requirement says "Läuft gerade ein Laden, erhalten die bisher Wartenden noch dessen Ergebnis, es wird aber nicht gespeichert. Ein `get` nach `invalidate` lädt neu."
+   - Current code only deletes from `this.werte` but doesn't touch `this.laufend`.
+   - If `invalidate` is called while a load is in progress, the current in-flight waiters should still get the result, but it should NOT be stored in the cache.
+   - A new `get` after `invalidate` should start a new load (not wait on the old one).
+   - So `invalidate` should: delete from `this.werte`, and delete from `this.laufend` (so new gets start fresh).
+   - But the existing waiters (those who already got the promise from `this.laufend.get()`) should still resolve normally.
+   - When the in-flight promise resolves, we should NOT store it in `this.werte` if the entry was invalidated.
+
+   How to implement this: We need a way to know that a particular load was invalidated. One approach: use a "generation" counter or a flag. Another approach: when `invalidate` is called, we remove from `this.laufend` (so new gets don't join), but the existing promise continues. When the promise resolves, we check if the current `this.laufend` entry for that key is still the same promise (if it was invalidated and a new load started, the old promise shouldn't store its result).
+
+   Actually, let me think more carefully. The requirement says:
+   - Existing waiters still get the result (so we don't reject/cancel the promise)
+   - The result is NOT stored (so the `then` callback shouldn't write to `this.werte`)
+   - A new `get` after invalidate starts a new load
+
+   So `invalidate` should:
+   - Delete from `this.werte`
+   - Delete from `this.laufend` (so new gets don't join this load)
+   
+   But then when the old promise resolves, it will still try to store in `this.werte` and delete from `this.laufend`. We need to guard against that.
+
+   One approach: store a unique token/counter per load. When the promise resolves, only store if the token matches the current expected token.
+
+   Simpler approach: check if the promise is still in `this.laufend` when it resolves. If `invalidate` removed it, don't store.
+
+   Let me think about this:
+   ```
+   const p = this.lade(schluessel);
+   this.laufend.set(schluessel, p);
+   const wert = await p;
+   this.laufend.delete(schluessel);  // This might delete a NEWER promise if invalidate + new get happened
+   this.werte.set(...)
+   ```
+
+   If invalidate removes from `this.laufend`, then `this.laufend.delete(schluessel)` at the end would try to delete a possibly different (newer) promise. We should only delete if it's the same promise.
+
+   Let me redesign:
+
+   ```
+   const p = this.lade(schluessel);
+   this.laufend.set(schluessel, p);
+   const wert = await p;
+   // Only clean up if this is still the current in-flight promise
+   if (this.laufend.get(schluessel) === p) {
+     this.laufend.delete(schluessel);
+     this.werte.set(schluessel, { wert, bis: this.opt.jetzt() + this.opt.ttlMs });
+     // LRU eviction
+   }
+   return wert;
+   ```
+
+   And `invalidate`:
+   ```
+   invalidate(schluessel: string): void {
+     this.werte.delete(schluessel);
+     this.laufend.delete(schluessel);  // so new gets don't join this load
+   }
+   ```
+
+   Wait, but if we delete from `this.laufend` in `invalidate`, then new `get` calls won't find an in-flight promise and will start a new load. That's correct per the requirement.
+
+   But what about the error case? If `lade` throws synchronously, we need to handle that too.
+
+7. **Synchronous throw from `lade`**: We need to catch synchronous throws and convert them to rejected promises so that the `laufend` map can be populated properly.
+
+   ```
+   let p: Promise<T>;
+   try {
+     p = this.lade(schluessel);
+   } catch (err) {
+     p = Promise.reject(err);
+   }
+   ```
+
+8. **Error propagation to waiters**: If a promise rejects, all waiters should get the error. The current code does `const wert = await p` which will throw, but the `laufend.delete` and `werte.set` after it won't execute (which is correct - errors shouldn't be cached). But we need to make sure the error is propagated to all who awaited the same promise.
+
+   Actually, since multiple callers get the same promise object, they'll all get the rejection. Good.
+
+   But we need to handle the case where the promise rejects - we should still clean up `this.laufend`:
+   ```
+   try {
+     const wert = await p;
+     if (this.laufend.get(schluessel) === p) {
+       this.laufend.delete(schluessel);
+       this.werte.set(schluessel, { wert, bis: this.opt.jetzt() + this.opt.ttlMs });
+       if (this.werte.size > this.opt.max) {
+         // evict LRU
+       }
+     }
+     return wert;
+   } catch (err) {
+     if (this.laufend.get(schluessel) === p) {
+       this.laufend.delete(schluessel);
+     }
+     throw err;
+   }
+   ```
+
+   Wait, but if we `throw err` and there's a `try/catch` around the await, we need to make sure the error propagates. Actually the function is `async`, so throwing will return a rejected promise, which is what we want.
+
+   Hmm, but there's an issue: if we don't have a try/catch around `await p`, and `p` rejects, the error propagates from the async function, but `this.laufend.delete(schluessel)` never runs. So the next caller would find the rejected promise in `this.laufend` and return the rejected promise (getting the same error). But the requirement says "Er wird nicht gespeichert, der nächste Aufruf lädt neu."
+
+   So we MUST catch the error and clean up `this.laufend`.
+
+   Let me also reconsider the `try/catch` approach for synchronous throws. If `this.lade(schluessel)` throws synchronously, we never get to `this.laufend.set(...)`, so concurrent callers starting at the same time would each try to call `this.lade` themselves (since `this.laufend.has()` would be false). That violates the "concurrent calls trigger only one load" requirement.
+
+   So the fix with `try { p = this.lade(...) } catch { p = Promise.reject(err) }` handles this correctly because we set `this.laufend` before any awaits.
+
+   Wait, actually in the synchronous case, if the first caller does:
+   ```
+   const p = this.lade(schluessel); // throws synchronously
+   this.laufend.set(schluessel, p); // never reached
+   ```
+   
+   Then a second concurrent caller checks `this.laufend.has(schluessel)` → false, so it tries to load again. That's wrong.
+
+   With the try/catch fix:
+   ```
+   let p: Promise<T>;
+   try {
+     p = this.lade(schluessel);
+   } catch (err) {
+     p = Promise.reject(err);
+   }
+   this.laufend.set(schluessel, p);
+   ```
+   Now `this.laufend` is always set, so concurrent callers will find it. 
+
+9. **LRU eviction details**: 
+   - On cache hit, move the key to the end (mark as recently used): `this.werte.delete(schluessel); this.werte.set(schluessel, treffer);`
+   - On eviction, delete the first key (least recently used): `this.werte.keys().next().value` or `[...this.werte.keys()][0]`
+
+   Current code uses `.pop()` which gets the LAST key (most recently used/inserted) - that's wrong. We need the FIRST key.
+
+   Also, on cache hit, we need to mark as recently used by deleting and re-inserting.
+
+Let me now compile all fixes:
+
+1. Change `treffer?.wert &&` to check existence: `treffer !== undefined` or `treffer &&`... actually just `treffer` check isn't enough since the object could have falsy `wert`. Use `if (treffer !== undefined)` or `if (this.werte.has(schluessel))`. Actually `treffer` is either the object or undefined (from Map.get), so `if (treffer)` would work... wait no. Map.get returns `undefined` if not found, and the stored value is always an object `{ wert: T; bis: number }`, so `if (treffer)` is fine for checking existence. But the issue is the `treffer?.wert &&` part - that's checking truthiness of `wert`. So change to `if (treffer && treffer.bis > this.opt.jetzt())`.
+
+   Wait, actually let me re-read: `if (treffer?.wert && treffer.bis >= this.opt.jetzt())`. The `treffer?.wert` part checks if `wert` is truthy. That's the bug. Change to just check `treffer` exists and TTL is valid.
+
+   Actually `treffer?.wert` evaluates to the value of `treffer.wert` if treffer exists, or `undefined` if not. So `treffer?.wert` is truthy only if treffer exists AND `wert` is truthy. We want: treffer exists AND TTL not expired. So: `if (treffer && treffer.bis > this.opt.jetzt())`.
+
+2. Change `>=` to `>` for TTL (exactly at ttlMs = expired).
+
+3. Handle synchronous throws from `lade`.
+
+4. Handle promise rejection (clean up `laufend`, propagate error).
+
+5. LRU: on hit, move to end; on evict, remove first.
+
+6. `invalidate`: also delete from `laufend`; when load completes, only store if the promise is still current.
+
+Let me write the corrected code:
+
+```ts
+export class LadeCache<T> {
+  private werte = new Map<string, { wert: T; bis: number }>();
+  private laufend = new Map<string, Promise<T>>();
+  private lade: (schluessel: string) => Promise<T>;
+  private opt: { ttlMs: number; max: number; jetzt: () => number };
+
+  constructor(lade: (schluessel: string) => Promise<T>, opt: { ttlMs: number; max: number; jetzt: () => number }) {
+    this.lade = lade;
+    this.opt = opt;
+  }
+
+  async get(schluessel: string): Promise<T> {
+    const treffer = this.werte.get(schluessel);
+    if (treffer && treffer.bis > this.opt.jetzt()) {
+      // LRU: mark as recently used
+      this.werte.delete(schluessel);
+      this.werte.set(schluessel, treffer);
+      return treffer.wert;
+    }
+    if (this.laufend.has(schluessel)) return this.laufend.get(schluessel)!;
+    
+    let p: Promise<T>;
+    try {
+      p = this.lade(schluessel);
+    } catch (err) {
+      p = Promise.reject(err);
+    }
+    this.laufend.set(schluessel, p);
+    
+    try {
+      const wert = await p;
+      if (this.laufend.get(schluessel) === p) {
+        this.laufend.delete(schluessel);
+        this.werte.set(schluessel, { wert, bis: this.opt.jetzt() + this.opt.ttlMs });
+        if (this.werte.size > this.opt.max) {
+          const aelteste = this.werte.keys().next().value as string;
+          this.werte.delete(aelteste);
+        }
+      }
+      return wert;
+    } catch (err) {
+      if (this.laufend.get(schluessel) === p) {
+        this.laufend.delete(schluessel);
+      }
+      throw err;
+    }
+  }
+
+  invalidate(schluessel: string): void {
+    this.werte.delete(schluessel);
+    this.laufend.delete(schluessel);
+  }
+}
+```
+
+Wait, let me reconsider the LRU eviction. When we insert a new value and size exceeds max, we evict the oldest. The new value was just inserted (at the end). The oldest is at the front. So `this.werte.keys().next().value` gives the first key, which is the LRU. But we should NOT evict the one we just inserted if max is 1... well actually if max is 1 and we just inserted, size is 1 which is not > max. So that's fine.
+
+Actually wait - what if the entry we just set IS the oldest? That can happen if we're replacing an existing entry... no, we delete and re-set on hit, and on miss we're setting a new entry. If size > max after setting, the oldest could be a different key. The one we just set is at the end (most recent), so `keys().next().value` will give a different key (unless size was max+1 before and we just added, but since we delete the old key first... actually we don't delete before set in the miss case).
+
+Hmm wait. In the miss case, if the key already exists in `this.werte` (but expired), we don't delete it first. So when we do `this.werte.set(schluessel, ...)`, it updates the value but keeps the position (in JS Maps, setting an existing key doesn't change its position). Then if size > max, we delete the first key which might be the same key we just updated!
+
+Actually no - if the key exists and is expired, and we do `this.werte.set(schluessel, newValue)`, the Map keeps the insertion order of that key. So it stays in its old position. Then `keys().next().value` could return that same key if it was the oldest.
+
+But wait, that's actually correct behavior for LRU. If the key was the least recently used and we just updated it (but in LRU terms, updating a value doesn't count as a "use" in the traditional sense... or does it?).
+
+Hmm, actually in this scenario: the key existed but expired. We're now loading a fresh value for it. This IS a use/access of the key, so it should be moved to the "most recently used" position. Let me add a delete before the set in the miss case too:
+
+Actually, let me reconsider. The requirement says "ein Treffer zählt als Benutzung" (a hit counts as a use). A miss followed by a successful load - is that a "use"? I think logically yes - we just accessed the key. So we should move it to the most-recently-used position.
+
+Let me just always delete before set:
+```
+this.werte.delete(schluessel);
+this.werte.set(schluessel, { wert, bis: ... });
+```
+
+This ensures the key is at the end (most recently used position).
+
+Actually, in the hit case we already do delete+set. In the miss case, we should also do delete+set to ensure proper ordering. Let me add the delete before set in the miss case too.
+
+Hmm but actually, if the key was expired and we're loading a new value, deleting first and then setting ensures it goes to the end. But the issue is: if the expired key was the only one and max is 1, then after delete size is 0, after set size is 1, which is not > max, so no eviction. Good.
+
+Let me finalize:
+
+```ts
+export class LadeCache<T> {
+  private werte = new Map<string, { wert: T; bis: number }>();
+  private laufend = new Map<string, Promise<T>>();
+  private lade: (schluessel: string) => Promise<T>;
+  private opt: { ttlMs: number; max: number; jetzt: () => number };
+
+  constructor(lade: (schluessel: string) => Promise<T>, opt: { ttlMs: number; max: number; jetzt: () => number }) {
+    this.lade = lade;
+    this.opt = opt;
+  }
+
+  async get(schluessel: string): Promise<T> {
+    const treffer = this.werte.get(schluessel);
+    if (treffer && treffer.bis > this.opt.jetzt()) {
+      this.werte.delete(schluessel);
+      this.werte.set(schluessel, treffer);
+      return treffer.wert;
+    }
+    if (this.laufend.has(schluessel)) return this.laufend.get(schluessel)!;
+
+    let p: Promise<T>;
+    try {
+      p = this.lade(schluessel);
+    } catch (err) {
+      p = Promise.reject(err);
+    }
+    this.laufend.set(schluessel, p);
+
+    try {
+      const wert = await p;
+      if (this.laufend.get(schluessel) === p) {
+        this.laufend.delete(schluessel);
+        this.werte.delete(schluessel);
+        this.werte.set(schluessel, { wert, bis: this.opt.jetzt() + this.opt.ttlMs });
+        if (this.werte.size > this.opt.max) {
+          const aelteste = this.werte.keys().next().value as string;
+          this.werte.delete(aelteste);
+        }
+      }
+      return wert;
+    } catch (err) {
+      if (this.laufend.get(schluessel) === p) {
+        this.laufend.delete(schluessel);
+      }
+      throw err;
+    }
+  }
+
+  invalidate(schluessel: string): void {
+    this.werte.delete(schluessel);
+    this.laufend.delete(schluessel);
+  }
+}
+```
+
+Let me verify each requirement:
+
+1. ✅ "Ein geladener Wert gilt `ttlMs` lang, gezählt ab dem Ende des Ladens. Nach genau `ttlMs` ist er abgelaufen."
+   - We set `bis: this.opt.jetzt() + this.opt.ttlMs` after loading completes (after `await p`).
+   - We check `treffer.bis > this.opt.jetzt()` (strict greater than), so at exactly `bis` it's expired. ✅
+
+2. ✅ "Auch `null`, `undefined`, `0`, `false` und `''` werden zwischengespeichert."
+   - We check `treffer &&` which only checks if the Map entry exists (the entry is always an object, never falsy). ✅
+
+3. ✅ "Gleichzeitige Aufrufe für denselben Schlüssel lösen nur ein Laden aus."
+   - We check `this.laufend.has(schluessel)` before starting a new load. ✅
+
+4. ✅ "Schlägt das Laden fehl (auch wenn `lade` synchron wirft), erhalten alle Wartenden den Fehler. Er wird nicht gespeichert, der nächste Aufruf lädt neu."
+   - Synchronous throw: caught and converted to rejected promise, stored in `laufend`. All waiters get the same rejected promise. ✅
+   - Error not stored: in catch block, we don't write to `this.werte`. ✅
+   - Next call loads fresh: we delete from `laufend` in catch block. ✅
+
+5. ✅ "Es bleiben höchstens `max` Werte gespeichert. Verdrängt wird der am längsten nicht benutzte Wert, ein Treffer zählt als Benutzung."
+   - On hit: delete + re-set moves to end (most recently used). ✅
+   - On eviction: delete first key (least recently used). ✅
+   - After new insert: delete+set ensures new entry is at end. ✅
+
+6. ✅ "`invalidate` entfernt den Wert. Läuft gerade ein Laden, erhalten die bisher Wartenden noch dessen Ergebnis, es wird aber nicht gespeichert. Ein `get` nach `invalidate` lädt neu."
+   - `invalidate` deletes from both `werte` and `laufend`. ✅
+   - Existing waiters already have the promise reference, they'll still get the result. ✅
+   - When the promise resolves, `this.laufend.get(schluessel) === p` will be false (either deleted by invalidate, or replaced by new load), so result is NOT stored. ✅
+   - New `get` after invalidate: `this.laufend.has(schluessel)` is false (was deleted), so new load starts. ✅
+
+Now let me also consider: what if there's an expired entry and a concurrent load is in progress? 
+- First `get`: finds expired entry, no `laufend` entry, starts load, sets `laufend`.
+- Second `get` (concurrent): finds expired entry (still expired), finds `laufend` entry, returns same promise. ✅
+
+What about: `invalidate` called, then immediately a `get` starts a new load, and THEN the old load completes?
+- Old load completes: `this.laufend.get(schluessel)` is the NEW promise, not `p` (old). So `=== p` is false. Old result not stored. ✅
+- New load completes: `this.laufend.get(schluessel) === p` (new p) is true. Stored. ✅
+
+I think this is correct. Let me also make sure there's no issue with the type of `this.werte.keys().next().value`. In TypeScript with strict mode, this could be `string | undefined`. Let me add a non-null assertion or handle it.
+
+Actually `this.werte.keys().next().value` - in TS this is typed as `string | undefined` in some versions. Since we check `this.werte.size > this.opt.max` first, and `max >= 1` (otherwise the cache makes no sense), there will always be at least one key. I'll use `!` or cast.
+
+Let me use: `const aelteste = this.werte.keys().next().value!;`
+
+Actually wait, I should double-check - could `max` be 0? If max is 0, then after every insert, size (1) > max (0), and we'd delete the just-inserted one. That seems like valid behavior (cache disabled). The `keys().next().value` would still work since we just inserted something.
+
+One more thing: the requirement says "Die öffentliche Schnittstelle bleibt gleich" - the public interface stays the same. The public interface is: `constructor(lade, opt)`, `get(schluessel)`, `invalidate(schluessel)`. All preserved. ✅
+
+And "kein `enum`, kein `namespace`, keine Parameter-Eigenschaften im Konstruktor" - I'm not using any of those. The constructor uses explicit field assignments. ✅
+
+Let me also make sure I'm not using `enum` or `namespace` - I'm not. ✅
+
+One last thing: should I worry about the `catch (err)` syntax? In older TS, `catch` variable must have a type annotation or no annotation. `catch (err)` without type is fine - TS infers `unknown`. And `throw err` is fine. ✅
+
+Actually, I want to double check one thing about the `p = this.lade(schluessel)` line. If `lade` returns a value that's not a Promise (e.g., throws inside a getter that looks synchronous), would this be an issue? No, because we have the try/catch. If it throws synchronously, we catch it. If it returns a non-Promise (TypeScript wouldn't allow this since the type is `(schluessel: string) => Promise<T>`), but at runtime if it somehow does, `await` would still handle it (await of a non-thenable just returns the value). So we're fine.
+
+I'm satisfied with the solution. Let me write the final version.

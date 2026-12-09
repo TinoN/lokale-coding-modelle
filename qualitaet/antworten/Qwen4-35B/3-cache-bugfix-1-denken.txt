@@ -1,0 +1,347 @@
+We need to fix the cache class.
+
+Rules:
+1. TTL counted from end of loading; after exactly ttlMs it is expired. So `bis = jetzt() + ttlMs`, and valid if `jetzt() < bis` (expired when `jetzt() >= bis`).
+2. Cache falsy values too — use `has` instead of truthiness check.
+3. Concurrent calls for same key trigger only one load — dedupe via laufend map. Also handle synchronous throw: `this.lade(schluessel)` may throw synchronously; need to catch. Use try/catch and wrap in Promise.resolve... Actually better: call inside a try, if it throws, treat as failed promise. But wait — "Schlägt das Laden fehl (auch wenn lade synchron wirft), erhalten alle Wartenden den Fehler." Hmm, if synchronous throw happens, there are no waiters yet at that moment (it's within the same get). But subsequent... Actually the requirement about sync throwing is that the error propagates as rejection of get (async function turns sync throw into rejection anyway), and that it's not cached. Also need laufend cleaned up.
+
+Actually more careful: to ensure sync throw doesn't leave the laufend entry, wrap. Let's implement:
+
+```ts
+async get(schluessel: string): Promise<T> {
+  const jetzt = this.opt.jetzt();
+  const treffer = this.werte.get(schluessel);
+  if (treffer !== undefined) {
+    if (treffer.bis > jetzt) {  // hmm
+      this.werte.delete(schluessel);
+      this.werte.set(schluessel, treffer); // move to end (MRU)
+      return treffer.wert;
+    }
+    this.werte.delete(schluessel);
+  }
+  const laufend = this.laufend.get(schluessel);
+  if (laufend) return laufend;
+  let p: Promise<T>;
+  try {
+    p = this.lade(schluessel);
+  } catch (e) {
+    return Promise.reject(e);  // but async: just throw e
+  }
+  ...
+}
+```
+
+Wait, ordering: expired entry should be removed from map. Also check expiry condition: "Nach genau ttlMs ist er abgelaufen" → expired when jetzt >= bis. So valid when jetzt < bis.
+
+TTL edge: if ttlMs is 0 then immediately expired. Fine with `<`.
+
+LRU eviction: at most max values stored; evict least recently used; a hit counts as use. Insert order in Map: re-insert on hit to move to end. Eviction: delete first key (`this.werte.keys().next().value`). Original code deleted the last key which is the newest — wrong.
+
+Should we evict when size > max, or >= max? "Es bleiben höchstens max Werte gespeichert" — after inserting, if size > max, evict oldest. If max is 0, then... size > 0 → evict, so nothing stored. Fine.
+
+Also should eviction only remove expired? Not needed.
+
+Failure: don't store, delete laufend entry, all waiters get the error, next call reloads. Since waiters await the same promise, they all get the rejection. But careful: if we use the same promise shared and it rejects, and there's an unhandled rejection issue? Each waiter attaches handlers via await, fine. But if nobody awaits... there's always at least the initiator.
+
+Also important: `this.laufend.delete(schluessel)` must happen in finally, so entry removed on failure too.
+
+Also invalidate: remove cached value; if load in progress, existing waiters still get its result, but it must not be stored; a get after invalidate reloads. So we need to track that invalidate happened during load. Implementation: keep a version/generation per key, or a set of "invalidated during load" keys. Approach: store on the laufend entry a record object with `prom` and `gültig` flag; invalidate sets flag false and deletes cached value. Then when load completes, check flag: if false, don't store.
+
+But careful: after invalidate during load, a new `get` — does it return the in-flight promise or start a new load? Rule: "Ein get nach invalidate lädt neu." So a get after invalidate must load again, i.e., not join the in-flight load whose result will be discarded. Hmm, "läuft gerade ein Laden, erhalten die bisher Wartenden noch dessen Ergebnis, es wird aber nicht gespeichert. Ein get nach invalidate lädt neu." Yes — the get after invalidate triggers a fresh load. So we need separate tracking.
+
+So the laufend map should be keyed such that after invalidation, a new load starts. Options: on invalidate, mark the in-flight entry as invalidated and delete it from laufend? But then waiters — they already hold the promise reference, they still await it (they were given the promise at call time). Waiters awaiting the promise object itself still get the result since they hold the reference. Yes! Waiters hold `this.laufend.get(schluessel)` promise reference already returned from their get. So deleting from laufend at invalidate doesn't affect them.
+
+But careful: if we delete the entry from laufend at invalidate time, then a concurrent second get (after invalidate) starts a new load — good. But there's a subtlety: the original load's completion handler would then delete the *new* entry from laufend (same key) — bug. Need to guard: only delete if the stored promise is identical (`this.laufend.get(schluessel) === p`).
+
+Also the original load's completion must not store into werte (because invalidated). So need flag.
+
+Let's design:
+
+```ts
+export class LadeCache<T> {
+  private werte = new Map<string, { wert: T; bis: number }>();
+  private laufend = new Map<string, Promise<T>>();
+  private verworfen = new Set<string>(); // keys whose in-flight load result must not be stored
+  private lade: (schluessel: string) => Promise<T>;
+  private opt: {...};
+
+  constructor(lade, opt) { ... }
+
+  async get(schluessel: string): Promise<T> {
+    const treffer = this.werte.get(schluessel);
+    if (treffer !== undefined) {
+      if (treffer.bis > this.opt.jetzt()) {
+        // LRU: move to end
+        this.werte.delete(schluessel);
+        this.werte.set(schluessel, treffer);
+        return treffer.wert;
+      }
+      this.werte.delete(schluessel);
+    }
+    const laufend = this.laufend.get(schluessel);
+    if (laufend !== undefined) return laufend;
+
+    let p: Promise<T>;
+    try {
+      p = this.lade(schluessel);
+    } catch (fehler) {
+      p = Promise.reject(fehler);
+    }
+    if (!this.laufend.has(schluessel)) this.laufend.set(schluessel, p);
+    ...
+  }
+}
+```
+
+Hmm careful: sync throw path — should we set laufend? It rejects immediately, no need, but setting then deleting in the finally is fine and simpler. Actually with `p = Promise.reject(fehler)` and then awaiting, the finally deletes it. Let's keep it simple:
+
+```ts
+async get(schluessel) {
+  const treffer = this.werte.get(schluessel);
+  if (treffer !== undefined) {
+    if (treffer.bis > this.opt.jetzt()) {
+      this.werte.delete(schluessel);
+      this.werte.set(schluessel, treffer);
+      return treffer.wert;
+    }
+    this.werte.delete(schluessel);
+  }
+  const laufend = this.laufend.get(schluessel);
+  if (laufend !== undefined) return laufend;
+
+  let p: Promise<T>;
+  try {
+    p = this.lade(schluessel);
+  } catch (fehler) {
+    throw fehler; // nothing to cache, no laufend entry to clean
+  }
+  this.laufend.set(schluessel, p);
+  try {
+    const wert = await p;
+    if (!this.verworfen.has(schluessel)) {
+      this.werte.delete(schluessel); // ensure freshness of recency ordering? Actually key may not exist
+      this.werte.set(schluessel, { wert, bis: this.opt.jetzt() + this.opt.ttlMs });
+      while (this.werte.size > this.opt.max) {
+        const aeltester = this.werte.keys().next().value;
+        if (aeltester === undefined) break;
+        this.werte.delete(aeltester);
+      }
+    }
+    return wert;
+  } finally {
+    if (this.laufend.get(schluessel) === p) this.laufend.delete(schluessel);
+    if (this.verworfen.has(schluessel)) this.verworfen.delete(schluessel);  // hmm careful
+  }
+}
+```
+
+Careful with `verworfen` clearing: if invalidate is called during load, verworfen has key. When load finishes, we must clear it so a subsequent get stores normally. But what if invalidate is called again during a new load? Let's think about the sequence:
+
+- t0: get A starts load p1, verworfen empty.
+- t1: invalidate → werte.delete, verworfen.add(key). Should we also delete laufend entry? If we delete it, then get at t2 starts p2 and sets laufend to p2. Then p1 finishes: `this.laufend.get(key) === p1`? No, it's p2, so we don't delete. Good. Then p1's completion: verworfen.has(key) → true → don't store. Then clear verworfen? That would wrongly clear the flag for p2 if p2 is still running. Hmm. Then p2 finishes and stores — but wait, we cleared the flag so it stores. That's correct actually (p2 wasn't invalidated). But what if invalidate is called again between p1 finishing and p2 finishing? Then verworfen.add(key), and p1's completion clears it → p2 stores despite being invalidated. Edge case; risky.
+
+Better approach: attach the flag to the load itself rather than key-based. Use a per-key state object:
+
+```ts
+private laufend = new Map<string, Lade<T>>();
+interface Lade<T> { p: Promise<T>; gespeichert: boolean }
+```
+
+But `get` returns `laufend.p` for waiters — waiters hold the promise reference from the map entry they read; if the entry is replaced or the flag flipped, waiters still get p's result. Good.
+
+invalidate: 
+```ts
+invalidate(schluessel) {
+  this.werte.delete(schluessel);
+  const eintrag = this.laufend.get(schluessel);
+  if (eintrag) {
+    eintrag.gueltig = false;   // or mark
+    this.laufend.delete(schluessel);  // so a new get starts a fresh load
+  }
+}
+```
+
+Hmm but if we delete from laufend and set flag false, then in the completion handler we check `eintrag.gueltig`. But the completion handler must also clean laufend only if it's still the same entry: `if (this.laufend.get(schluessel) === eintrag) this.laufend.delete(schluessel)`.
+
+Wait: but does deleting the laufend entry matter for waiters? No — they hold the promise. But do we want the invalidated in-flight load's result to still be returned to those waiters? Yes, "erhalten die bisher Wartenden noch dessen Ergebnis". Yes.
+
+Now also: is it correct to delete the laufend entry so that a subsequent get starts a new load rather than joining? The spec says "Ein get nach invalidate lädt neu." So yes.
+
+Hmm, but there's an alternative reading: maybe get after invalidate joins the running load? No — "lädt neu" clearly means loads again.
+
+Now what about "Er wird nicht gespeichert, der nächste Aufruf lädt neu" for errors — handled by finally deleting the entry and not caching on rejection.
+
+Also potential issue: unhandled rejection if `p` rejects and only some waiters... Actually if a load rejects and the only awaiter... Each get that joins awaits p, so all get the rejection. The initiator awaits too. But there's a subtle unhandled-rejection: `this.lade()` may return a rejected promise; we set it into laufend and await immediately (in the same async function, after `this.laufend.set`). Between set and await there's no async gap (set is sync, then try/await) — actually `try { const wert = await p; }` — await is scheduled immediately after; no microtask gap where another get could... well, another get could only run if we yield. `await p` yields. At that point, has a rejection handler been attached to p? `await p` attaches a handler synchronously when evaluating await? The await expression first gets the promise (p is already a promise), then subscribes — this subscription happens synchronously in the same microtask as the await evaluation? Per spec, `Await(value)`: if value is a promise, it calls `promise.then(resolve, reject)` synchronously? Actually `Await` performs `promiseResultRecord` by calling `promise.[[Then]]`... In the spec, `Await(value)` → `promiseResolvedValues`... Let me recall: the await resolution: it gets value, then if Type is Promise, calls `PerformPromiseThen(promise, resolve, reject)` — yes, synchronously within the same tick. Since we reach `await p` in the same synchronous block as creating p (no intervening await before), no unhandled rejection. Good.
+
+But careful: in the joiner path `if (laufend !== undefined) return laufend;` — the get returns p; the caller awaits. Fine.
+
+Another subtlety: what if the load rejects and there were no other awaiters — the initiator handles it. Fine.
+
+Also should we handle the case where `p` isn't a real promise (lade returns non-promise)? Type says Promise<T>. Could wrap with Promise.resolve(p) for safety — but that changes nothing important. Actually if `lade` returns a non-thenable at runtime, `await p` works anyway. But if the returned object is not a promise and rejects... not needed. Let's keep it simple but maybe wrap: `p = Promise.resolve(this.lade(schluessel))` — hmm, that would convert sync throw? No, the call itself throws before Promise.resolve. Keep as is but ensure try/catch.
+
+Actually with try/catch around `this.lade(...)`, sync throw → we rethrow → get rejects (async function). Nothing cached, no laufend entry. Good. But then "erhalten alle Wartenden den Fehler" — for sync throw there's only one caller in that moment. Fine.
+
+Hmm, but there's a scenario: two concurrent gets; first's `lade` throws synchronously; second's get happens... they're separate calls; first rejects. Second call starts its own load. Fine.
+
+Now LRU on hit: "ein Treffer zählt als Benutzung" — so on cache hit, refresh recency. Map insertion order = usage order, oldest first. Evict `keys().next().value` (oldest).
+
+Also, should the TTL check use `jetzt()` once? Yes, call once.
+
+Another thing: `max` could be such that we store then evict. If max is 0, storing then evicting the just-inserted one leaves 0. Our while loop handles it.
+
+Should the eviction happen also considering only max limit... yes.
+
+Also: when a value is expired and we delete it — fine.
+
+Another consideration: after a hit, do we need to also count... yes done.
+
+Now, "Ein geladener Wert gilt ttlMs lang, gezählt ab dem Ende des Ladens" — bis = jetzt() (after await) + ttlMs. Good.
+
+Let me also consider: should an in-flight load's key... when storing, we should `delete` then `set`? Not necessary since a fresh set on existing key keeps original position. Actually if key already exists in werte (expired but not deleted? we deleted it) — we deleted expired ones. But there's a case: invalidate deleted it. Another case: value stored while a load ran and wasn't invalidated... Hmm, if key exists in werte when we store, `set` keeps the old insertion position (stale recency). To be safe, delete before set. Let's include delete.
+
+Also there's an interesting case: value was in cache but expired, deleted at get start. Good.
+
+Now let's also think about whether the "verworfen" flag should apply to storing when invalidate happens *before* the load started but... no.
+
+One more subtlety: invalidate while a load runs, then the invalidated load completes and doesn't store. But its waiters got the result. Then a new get loads again. Good.
+
+Another subtlety: what if invalidate is called, we delete laufend entry, then a new get creates a new entry. Then the old load completes and the finally checks `this.laufend.get(schluessel) === eintragAlt` → false → no delete. Good.
+
+Now write the final code with the same public interface: constructor(lade, opt), get, invalidate. Private fields as before but type of laufend changes — that's fine, private.
+
+Also maybe use a class-level private type declaration for the Lade record. Only removable type syntax allowed — `type` alias is fine (removable). Let's use an interface or type alias.
+
+Let me write:
+
+```ts
+type Eintrag<T> = { wert: T; bis: number };
+type Lade<T> = { promise: Promise<T>; speichern: boolean };
+
+export class LadeCache<T> {
+  private werte = new Map<string, Eintrag<T>>();
+  private laufend = new Map<string, Lade<T>>();
+  private lade: (schluessel: string) => Promise<T>;
+  private opt: { ttlMs: number; max: number; jetzt: () => number };
+
+  constructor(lade: (schluessel: string) => Promise<T>, opt: { ttlMs: number; max: number; jetzt: () => number }) {
+    this.lade = lade;
+    this.opt = opt;
+  }
+
+  async get(schluessel: string): Promise<T> {
+    const jetzt = this.opt.jetzt();
+    const treffer = this.werte.get(schluessel);
+    if (treffer !== undefined) {
+      if (treffer.bis > jetzt) {
+        // Treffer zählt als Benutzung: an das Ende der Nutzungshistorie stellen
+        this.werte.delete(schluessel);
+        this.werte.set(schluessel, treffer);
+        return treffer.wert;
+      }
+      this.werte.delete(schluessel);
+    }
+
+    const laufend = this.laufend.get(schluessel);
+    if (laufend !== undefined) return laufend.promise;
+
+    let promise: Promise<T>;
+    try {
+      promise = this.lade(schluessel);
+    } catch (fehler) {
+      throw fehler;
+    }
+    const eintrag: Lade<T> = { promise, speichern: true };
+    this.laufend.set(schluessel, eintrag);
+
+    try {
+      const wert = await promise;
+      if (eintrag.speichern) {
+        const bis = this.opt.jetzt() + this.opt.ttlMs;
+        this.werte.delete(schluessel);
+        this.werte.set(schluessel, { wert, bis });
+        while (this.werte.size > this.opt.max) {
+          const aeltester = this.werte.keys().next();
+          if (aeltester.done) break;
+          this.werte.delete(aeltester.value);
+        }
+      }
+      return wert;
+    } finally {
+      if (this.laufend.get(schluessel) === eintrag) this.laufend.delete(schluessel);
+    }
+  }
+
+  invalidate(schluessel: string): void {
+    this.werte.delete(schluessel);
+    const eintrag = this.laufend.get(schluessel);
+    if (eintrag !== undefined) {
+      eintrag.speichern = false;
+      this.laufend.delete(schluessel);
+    }
+  }
+}
+```
+
+Wait: `promise = this.lade(schluessel)` — if lade returns a non-promise (bad), `await` handles. But there's a subtlety: `promise` could be a rejected promise from lade; we set it into laufend and then await in finally-block-guarded try. Between `this.laufend.set` and `await promise`, no yielding. Good, no unhandled rejection risk... Actually wait — is there a risk that another get joins the rejected promise? They'd get rejection too, handled.
+
+Hmm, one thing: `this.lade(schluessel)` returning a promise — if `promise` is not a real promise object but thenable? ignore.
+
+Also `Promise.resolve` wrapping: to guarantee `this.laufend.get(...) === eintrag` semantics fine.
+
+One more potential issue: if `max` is negative or something, `while (size > max)` loop deletes everything; keys().next().done guard prevents infinite loop.
+
+Also should we worry about `jetzt()` being called twice (once for expiry, once for bis)? That's fine and correct.
+
+Edge: ttlMs could be 0 → bis = jetzt, and `bis > jetzt` false → expired immediately. Consistent with "nach genau ttlMs abgelaufen".
+
+Also potential test: TTL uses fake `jetzt` clock. On cache hit we don't call jetzt for update, good.
+
+Hmm, one more consideration about the sync-throw path: should it also not leave anything? We throw before setting laufend — good. But should we consider that a sync throw means "alle Wartenden erhalten den Fehler"? With sync throw there can't be waiters at that point... unless a previous get was in flight — no, if a load were in flight we'd have returned it.
+
+Another consideration: should errors also be "not stored" for the `verworfen` interplay — fine.
+
+Also maybe add a `puffer` for the case where the load result should be stored even if invalidated? No, spec says not stored.
+
+Let me double check the LRU ordering interplay with eviction: "Es bleiben höchstens max Werte gespeichert. Verdrängt wird der am längsten nicht benutzte Wert, ein Treffer zählt als Benutzung." Our approach: on hit, delete+set to move to end. On insert (after load), delete+set to move to end. Evict from front (oldest used). Good.
+
+Should eviction also happen on hit? No need.
+
+One more: what about a get that hits cache for a key with an in-flight load? Cache hit takes precedence — fine (fresh value). Actually if there's an in-flight load, the cached value would have been expired or invalidated, so no conflict.
+
+Also consider: should the load-in-progress dedup also cover the case where a value was invalidated and then get is called → new load (yes, we delete laufend on invalidate).
+
+Final: also the interface remains public: get, invalidate, constructor. Private members unchanged in spirit.
+
+I'll also handle the possibility that `lade` returns a non-thenable? No.
+
+Let me also double-check unhandled rejection with `eintrag.speichern = false` path: the promise rejection is still handled by the initiator's await (in try/finally, rejection propagates). Yes, finally doesn't swallow.
+
+Write final answer in German comments, one code block.
+
+Maybe also add: if the promise rejects, nothing cached — handled by not reaching the store code.
+
+Let me also consider a test scenario that might be checked: "Gleichzeitige Aufrufe für denselben Schlüssel lösen nur ein Laden aus." With `get` being async, both calls run synchronously up to the first await: the first awaits the load; the second joins. But careful: the first `get` runs synchronously until `await promise`. The second get called after in the same tick sees laufend. Good. But if the second `get` is called before the first `get`'s synchronous part... irrelevant.
+
+However there's a subtle scenario: two gets called with `lade` being async (returns promise). First call: sets laufend, awaits. Second call: joins. Both return same value. Count of lade calls = 1. ✓
+
+Scenario: `get` after invalidate loads again: invalidate called synchronously between gets? e.g.:
+```
+const p1 = c.get('a'); // starts load
+c.invalidate('a');
+const p2 = c.get('a'); // must trigger new load
+```
+With our code: p1's load in flight; invalidate deletes werte and laufend entry (marking speichern=false); p2 sees no cached, no laufend → new load. ✓ lade called twice.
+
+Then p1 resolves → doesn't store. p2 resolves → stores. ✓
+
+Scenario: invalidate after result stored but before get: get loads. ✓
+
+Another test possibly: after a failed load, next get reloads. ✓ (finally deletes entry on rejection).
+
+Scenario: falsy values cached: get returns '' and second call doesn't reload. Our check `treffer !== undefined` — careful! If the cached value is `undefined` (T includes undefined), then `this.werte.get` returns the entry object `{wert: undefined, bis}`, not undefined. So `treffer !== undefined` correctly distinguishes. ✓ Good — the entry is an object, not the value.
+
+Also, a test might check that `undefined` values cached: entry exists → hit. ✓
+
+Now the type `Eintrag<T>` and `Lade<T>` declarations at module top level — allowed (removable type syntax). Good.
+
+Final answer.

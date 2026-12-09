@@ -1,0 +1,4 @@
+{"engine": "Strata", "label": "kurz 1", "prompt": "prompt-kurz.txt", "ein": 2318, "cache": 0, "aus": 298, "ttft_s": 19.38, "lesen_tps": 119.6, "schreiben_tps": 11.1, "stopp": "end_turn", "frei_min_prozent": 34, "swap_max_mb": 1, "swapouts": 0}
+{"engine": "Strata", "label": "kurz 2", "prompt": "prompt-kurz.txt", "ein": 2318, "cache": 0, "aus": 387, "ttft_s": 19.86, "lesen_tps": 116.7, "schreiben_tps": 11.1, "stopp": "end_turn", "frei_min_prozent": 34, "swap_max_mb": 1, "swapouts": 0}
+{"engine": "Strata", "label": "kurz 3", "prompt": "prompt-kurz.txt", "ein": 2318, "cache": 0, "aus": 500, "ttft_s": 19.85, "lesen_tps": 116.7, "schreiben_tps": 10.8, "stopp": "end_turn", "frei_min_prozent": 34, "swap_max_mb": 1, "swapouts": 0}
+{"engine": "Strata", "label": "lang", "prompt": "prompt-lang.txt", "ein": 21016, "cache": 0, "aus": 423, "ttft_s": 144.88, "lesen_tps": 145.1, "schreiben_tps": 11.1, "stopp": "end_turn", "frei_min_prozent": 34, "swap_max_mb": 1, "swapouts": 0}

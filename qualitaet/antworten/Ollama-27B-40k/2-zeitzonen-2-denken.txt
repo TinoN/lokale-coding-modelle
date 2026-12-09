@@ -1,0 +1,1944 @@
+Let me analyze the two failing tests:
+
+1. **Doppelte Ortszeit (Winterzeit/Overlap)**: Expected `2026-10-25T00:30:00.000Z`, got `2026-10-25T01:30:00.000Z`
+   - Berlin switches from CEST (UTC+2) to CET (UTC+1) on 2026-10-25 at 03:00 local time.
+   - So 02:30 local time occurs twice: once at UTC+2 (00:30 UTC) and once at UTC+1 (01:30 UTC).
+   - The expected answer is the **earlier** one: `00:30 UTC`.
+   - My current code: `off1 < off2 → result = guess - off2 * 60000`
+   - Let me trace through: `guess = Date.UTC(2026, 9, 25, 2, 30) = 2026-10-25T02:30:00.000Z`
+   - `off1 = offsetMinutes(guess)`: At `02:30 UTC`, Berlin is still in CEST (UTC+2), so local time is `04:30`. The offset is +120 minutes.
+   - `utc1 = guess - 120*60000 = 2026-10-25T00:30:00.000Z`
+   - `off2 = offsetMinutes(utc1)`: At `00:30 UTC`, Berlin is in CEST (UTC+2), so local time is `02:30`. The offset is +120 minutes.
+   - Since `off1 === off2` (both 120), the code returns `utc1 = 00:30 UTC`.
+   
+   Wait, that should give the correct answer. Let me re-think...
+
+   Actually wait. The overlap happens at 02:00-03:00 local time. At 03:00 local, clocks go back to 02:00. So:
+   - First 02:30 local: UTC+2 → 00:30 UTC
+   - Second 02:30 local: UTC+1 → 01:30 UTC
+   
+   The `guess` is `Date.UTC(2026, 9, 25, 2, 30) = 02:30 UTC`.
+   - At 02:30 UTC in Berlin: We're past the switch (which happened at 01:00 UTC = 03:00 CEST → 02:00 CET). So at 02:30 UTC, Berlin is in CET (UTC+1). Local time = 03:30. Offset = +60 minutes.
+   - `off1 = 60`
+   - `utc1 = guess - 60*60000 = 2026-10-25T01:30:00.000Z`
+   - At 01:30 UTC in Berlin: Still before the switch (switch at 01:00 UTC). Wait, 01:30 UTC is AFTER 01:00 UTC. So Berlin is in CET (UTC+1). Local time = 02:30. Offset = +60.
+   - `off2 = 60`
+   - Since `off1 === off2`, returns `utc1 = 01:30 UTC`.
+   
+   But the expected answer is `00:30 UTC` (the earlier occurrence). The problem is that my two-iteration approach converges to the later occurrence.
+
+   For overlaps, I need to find the earlier occurrence. The earlier occurrence has the larger offset (since it's before the switch, e.g., UTC+2 instead of UTC+1). So for overlaps, I should use `guess - off1` (the first iteration's result) rather than `guess - off2`.
+
+   Wait no. Let me think more carefully.
+
+   For a gap (spring forward): The local time doesn't exist. The "shift forward" means we should use the later offset (the new one). Example: 02:30 in Berlin on 2026-03-29. Gap is 02:00-03:00. After the gap, offset is +120 (CEST). Before the gap, offset is +60 (CET). The local time 02:30 doesn't exist. We shift to 03:30 local = 01:30 UTC (with offset +120). So `result = guess - off2` where off2 is the new (larger) offset.
+
+   For an overlap (fall back): The local time exists twice. We want the earlier one. The earlier one has the larger offset. So `result = guess - off1` where off1 is the larger offset? No...
+
+   Let me re-think the approach.
+
+   Actually, let me think about this differently. The issue is that the two-iteration approach doesn't converge properly for overlaps.
+
+   Let me think about what happens with a different approach:
+
+   For a given local date and time, I want to find the UTC timestamp. The approach should be:
+   1. Compute `guess = Date.UTC(y, mo, d, uhr, min)` (treat local as UTC)
+   2. Get the offset at `guess` → `off1`
+   3. Compute `utc1 = guess - off1 * 60000`
+   4. Get the offset at `utc1` → `off2`
+   
+   If `off1 === off2`, we're done: `utc1` is correct.
+   
+   If `off1 !== off2`, we're in a gap or overlap region.
+
+   **Gap** (spring forward, e.g., Berlin 2026-03-29, 02:30 local):
+   - `guess = 02:30 UTC`
+   - At 02:30 UTC, Berlin is already in CEST (switch happens at 01:00 UTC). Local time = 04:30. `off1 = 120`.
+   - `utc1 = 02:30 - 2:00 = 00:30 UTC`
+   - At 00:30 UTC, Berlin is in CET (before switch). Local time = 01:30. `off2 = 60`.
+   - `off1 (120) > off2 (60)`: This is a gap. The local time 02:30 doesn't exist.
+   - Expected: shift forward by the gap length. Gap is 1 hour. So 02:30 → 03:30 local = 01:30 UTC (with offset 120).
+   - `guess - off2 * 60000 = 02:30 - 01:00 = 01:30 UTC`. ✓
+   
+   **Overlap** (fall back, e.g., Berlin 2026-10-25, 02:30 local):
+   - `guess = 02:30 UTC`
+   - At 02:30 UTC, Berlin is in CET (switch already happened at 01:00 UTC). Local time = 03:30. `off1 = 60`.
+   - `utc1 = 02:30 - 01:00 = 01:30 UTC`
+   - At 01:30 UTC, Berlin is in CET (after switch at 01:00 UTC). Local time = 02:30. `off2 = 60`.
+   - `off1 (60) === off2 (60)`: Returns `utc1 = 01:30 UTC`.
+   
+   But expected is `00:30 UTC`! The problem is that at 02:30 UTC, the offset is already 60 (CET), so the algorithm "thinks" it's converged but it's actually on the wrong side.
+
+   The issue is that for overlaps, the guess `Date.UTC(y, mo, d, uhr, min)` might already be in the post-switch region, and the offset there is the "smaller" one. The algorithm converges to the later occurrence.
+
+   To fix this, I need a different strategy. Let me think...
+
+   One approach: Try both possible offsets. For a given local time, the UTC timestamp could be `guess - off_early` or `guess - off_late`, where `off_early` is the larger offset (before the switch) and `off_late` is the smaller offset (after the switch).
+
+   Actually, a better approach: Instead of starting with `guess` and iterating, I should:
+   1. Get the offset just before and just after the transition.
+   2. Try both and see which one gives the correct local time.
+
+   Or alternatively, a more robust approach:
+   - Compute `utc_candidate = guess - off * 60000` for the offset at `guess`.
+   - Check what local time this UTC corresponds to. If it matches the desired local time, we're done.
+   - If not, try the other side of the transition.
+
+   Actually, let me think about a cleaner approach. The standard technique is:
+
+   1. `guess = Date.UTC(y, mo, d, uhr, min)`
+   2. `off1 = offsetAt(guess)` 
+   3. `candidate1 = guess - off1 * 60000`
+   4. `off2 = offsetAt(candidate1)`
+   5. If `off1 === off2`, return `candidate1`.
+   6. If `off1 > off2` (gap): return `guess - off2 * 60000` (shift forward)
+   7. If `off1 < off2` (overlap): return `guess - off1 * 60000` (take earlier)
+
+   Wait, let me re-check with the overlap case:
+   - `guess = 02:30 UTC`
+   - `off1 = offsetAt(02:30 UTC)`: Berlin is in CET (UTC+1). `off1 = 60`.
+   - `candidate1 = 02:30 - 01:00 = 01:30 UTC`
+   - `off2 = offsetAt(01:30 UTC)`: Berlin is in CET (UTC+1). `off2 = 60`.
+   - `off1 === off2` → returns `01:30 UTC`. WRONG.
+
+   The problem is that the guess already falls in the "second" region of the overlap, so the iteration converges immediately to the wrong answer.
+
+   I need a different approach. Let me think about what "the earlier one" means.
+
+   For an overlap, the local time `T` maps to two UTC times:
+   - `T - off_early` (where `off_early` is the pre-transition offset, larger)
+   - `T - off_late` (where `off_late` is the post-transition offset, smaller)
+   
+   The "earlier" UTC time is `T - off_early` (since off_early > off_late, subtracting more gives a smaller UTC value).
+
+   So the issue is: how do I detect that I'm in an overlap and find the earlier offset?
+
+   One approach: Instead of using `offsetAt(guess)`, I should look at the offset slightly before and after the transition. But that's complex.
+
+   Alternative approach: Use a different initial guess. Instead of `Date.UTC(y, mo, d, uhr, min)`, I could try both `guess` and `guess + MS_PER_HOUR` (or some offset) and pick the right one.
+
+   Actually, a cleaner approach that works for both gaps and overlaps:
+
+   1. Compute `guess = Date.UTC(y, mo, d, uhr, min)`
+   2. Get `off1 = offsetAt(guess)`
+   3. Compute `candidate = guess - off1 * 60000`
+   4. Get `off2 = offsetAt(candidate)`
+   5. If `off1 === off2`: return `candidate` (normal case)
+   6. If `off1 > off2`: We're in a gap. The local time doesn't exist. Shift forward: return `guess - off2 * 60000` (which gives the time after the gap, in the new timezone)
+   7. If `off1 < off2`: We're in an overlap. The local time exists twice. Take the earlier one: return `guess - off2 * 60000` (the larger offset gives the earlier UTC)
+
+   Wait, let me check:
+   - Overlap: `off1 = 60, off2 = 60` → they're equal, so we return candidate = 01:30 UTC. Still wrong!
+
+   The fundamental issue is that `guess = 02:30 UTC` is already past the transition, so both `off1` and `off2` are 60, and the algorithm thinks it's in the "normal" case.
+
+   I need a different strategy. Let me think about this more carefully.
+
+   The problem with the two-iteration approach is that it doesn't detect overlaps when the initial guess is already in the "second" occurrence of the overlap.
+
+   Better approach: I need to check if the local time at the candidate actually matches the desired local time. If it doesn't match, I need to adjust.
+
+   Let me think of another approach:
+
+   For a given local date/time, find the UTC equivalent:
+   1. Start with `guess = Date.UTC(y, mo, d, uhr, min)`
+   2. `off1 = offsetAt(guess)`
+   3. `candidate = guess - off1 * 60000`
+   4. `off2 = offsetAt(candidate)`
+   5. If `off1 === off2`: 
+      - Verify: Does `candidate` actually represent the desired local time?
+      - `localAtCandidate = candidate + off2 * 60000` → this should equal `guess`
+      - Actually, `candidate = guess - off1 * 60000`, and if `off1 === off2`, then `candidate + off2 * 60000 = guess`. So the local time at `candidate` is `guess` interpreted with offset `off2`, which equals `uhr:min`. ✓
+      - Return `candidate`.
+   6. If `off1 > off2` (gap): Return `guess - off2 * 60000`
+   7. If `off1 < off2` (overlap): Return `guess - off2 * 60000`
+
+   Hmm, but the problem is case 5 when it shouldn't apply. Let me re-examine.
+
+   Actually wait. Let me re-check my trace for the overlap case more carefully.
+
+   Berlin 2026-10-25: CET/CEST transition. CEST (UTC+2) ends at 03:00 local = 01:00 UTC. After that, it's CET (UTC+1).
+
+   So the transition happens at 01:00 UTC. Before 01:00 UTC: offset = +120. After 01:00 UTC: offset = +60.
+
+   `guess = Date.UTC(2026, 9, 25, 2, 30) = 2026-10-25T02:30:00.000Z`
+
+   `off1 = offsetAt(02:30 UTC)`: 02:30 UTC is after 01:00 UTC, so we're in CET. Offset = +60. `off1 = 60`.
+   
+   `candidate = 02:30 - 01:00 = 01:30 UTC`
+   
+   `off2 = offsetAt(01:30 UTC)`: 01:30 UTC is after 01:00 UTC, so we're in CET. Offset = +60. `off2 = 60`.
+   
+   `off1 === off2` → return `candidate = 01:30 UTC`.
+   
+   But the desired local time is 02:30. At 01:30 UTC with offset +60, local time = 02:30. ✓
+   
+   But the expected answer is 00:30 UTC! At 00:30 UTC with offset +120, local time = 02:30. ✓ (earlier occurrence)
+
+   So the issue is clear: the two-iteration method converges to the later occurrence because the initial guess is already in the "later" region.
+
+   **Solution**: I need to also check the "other side". One approach:
+   - After getting the candidate, also compute a "previous" candidate by using a slightly earlier offset.
+   - Or: Try `guess - (off1 + 60) * 60000` to see if that also gives the correct local time.
+   - Or: Use a different initial guess that's more likely to be in the "first" occurrence.
+
+   Actually, a cleaner approach: Instead of using `guess` as the starting point, I should use a point that's guaranteed to be before any transition on that day. For example, use `Date.UTC(y, mo, d, 0, 0)` (midnight UTC) as the reference, or better, use the local midnight.
+
+   Actually, let me think about a completely different approach that's more robust:
+
+   **Approach: Binary search or multi-candidate**
+
+   For a given local time `L = y-mo-d HH:MM`:
+   1. Compute `guess = Date.UTC(y, mo, d, HH, MM)`
+   2. `off = offsetAt(guess)`
+   3. `utc = guess - off * 60000`
+   4. `off2 = offsetAt(utc)`
+   5. If `off === off2`: return `utc`
+   6. If `off > off2` (gap): The local time doesn't exist. The "correct" UTC is `guess - off2 * 60000` (shifted into the new zone).
+   7. If `off < off2` (overlap): The local time exists twice. The earlier one is `guess - off2 * 60000`.
+
+   But as we saw, this doesn't work for overlaps when the guess is in the "second" region.
+
+   **Alternative approach**: For the overlap case, instead of starting with `guess`, start with a point that's definitely in the "first" region. For example, subtract an extra hour from the guess:
+
+   Actually, let me think about this differently. The issue is specifically with the fallback (autumn) transition. Let me think about what offset to use.
+
+   For a fallback transition at `T_trans` (in UTC), where offset changes from `off_old` (larger) to `off_new` (smaller):
+   - The overlap is for local times between `T_trans - off_old` and `T_trans - off_new` (in UTC).
+   - Actually, the overlap in local time is from `T_trans - off_old` (local) to `T_trans - off_new` (local), which is a period of `off_old - off_new` duration.
+   - During this overlap, a local time `L` maps to two UTC times: `L - off_old` and `L - off_new`.
+   - The earlier UTC is `L - off_old` (larger offset subtracted → smaller result).
+
+   So for the "earlier" occurrence, I need the **larger** offset (the one before the transition).
+
+   The problem is: how do I know which offset is "before the transition"? 
+
+   One idea: If `off1 < off2`, it means the candidate moved to a region with a larger offset, which means we crossed a transition going backwards. The earlier occurrence uses `off2` (the larger offset). So return `guess - off2 * 60000`.
+
+   But in our case, `off1 === off2 === 60`, so we never detect the overlap.
+
+   **Better idea**: Don't just do two iterations. Do a "probe" approach:
+   - Compute the offset at a point well before the desired time (e.g., midnight of that day in local time, approximated).
+   - Compare with the offset at the desired time.
+
+   Actually, here's another approach that's commonly used:
+
+   **The "two probes" method**:
+   1. `guess = Date.UTC(y, mo, d, HH, MM)`
+   2. `off1 = offsetAt(guess - 3600000)` (one hour before)
+   3. `off2 = offsetAt(guess + 3600000)` (one hour after)
+   4. If `off1 === off2`: Normal case. Return `guess - off1 * 60000`.
+   5. If `off1 > off2`: Gap (spring forward). Return `guess - off2 * 60000`.
+   6. If `off1 < off2`: Overlap (fall back). Return `guess - off1 * 60000` (earlier = larger offset).
+
+   Wait, let me check this with our failing cases.
+
+   **Overlap case** (Berlin 2026-10-25, 02:30 local):
+   - Transition at 01:00 UTC (CEST→CET, offset goes from 120 to 60).
+   - `guess = 02:30 UTC`
+   - `off1 = offsetAt(01:30 UTC)`: After 01:00 UTC → CET → offset = 60.
+   - `off2 = offsetAt(03:30 UTC)`: After 01:00 UTC → CET → offset = 60.
+   - `off1 === off2` → returns `guess - 60*60000 = 01:30 UTC`. Still wrong!
+
+   The problem is that both probes are in the "after" region. I need to probe further back.
+
+   Hmm, this is tricky. The issue is that the transition can happen at any time during the day, and the overlap/gap might be anywhere.
+
+   **Yet another approach**: Instead of probing around `guess`, probe around the transition itself. But I don't know where the transition is.
+
+   **Better approach**: The key insight is that for a given local date, the UTC time might be on either side of a transition. Let me try both:
+
+   1. `guess = Date.UTC(y, mo, d, HH, MM)`
+   2. `off = offsetAt(guess)`
+   3. `utc_a = guess - off * 60000`
+   4. `off_a = offsetAt(utc_a)`
+   5. If `off === off_a`: `utc_a` is a valid answer (but might not be the "earliest" one for overlaps).
+   6. Also try: `off_b = offsetAt(guess - 3600000)` or some other probe.
+   7. If `off_b > off` and `off_b !== off_a`: There's a transition, and the earlier occurrence uses `off_b`.
+
+   Actually, let me think about this more carefully with a different strategy.
+
+   **The "resolve" approach used by many libraries**:
+
+   For converting local time to UTC:
+   1. Start with `utc = Date.UTC(y, mo, d, HH, MM)` (treating local as UTC)
+   2. `offset = getOffset(utc)` (offset at this UTC instant)
+   3. `utc = utc - offset * 60000`
+   4. `newOffset = getOffset(utc)`
+   5. If `newOffset !== offset`, adjust: `utc = utc + (offset - newOffset) * 60000`
+   
+   This is essentially: `utc = guess - newOffset * 60000` when they differ.
+   
+   But as we saw, this converges to the wrong answer for overlaps when the guess is in the "second" region.
+
+   **The correct fix**: For overlaps, we want the **earlier** UTC. The earlier UTC corresponds to the **larger** offset. So after computing `utc_a` and finding it's valid, I should also check if there's an earlier valid UTC.
+
+   Here's my revised approach:
+
+   1. `guess = Date.UTC(y, mo, d, HH, MM)`
+   2. `off1 = offsetAt(guess)`
+   3. `utc1 = guess - off1 * 60000`
+   4. `off2 = offsetAt(utc1)`
+   5. If `off1 === off2`: 
+      - `utc1` is valid. But check if there's an earlier one.
+      - `off_earlier = offsetAt(utc1 - 3600000)` (probe one hour earlier)
+      - If `off_earlier > off2`: There's a transition. The earlier occurrence is `guess - off_earlier * 60000`.
+      - Return `guess - off_earlier * 60000` if `off_earlier > off2`, else return `utc1`.
+   6. If `off1 > off2` (gap): Return `guess - off2 * 60000`
+   7. If `off1 < off2` (overlap detected in iteration): Return `guess - off2 * 60000`
+
+   Let me check:
+
+   **Overlap case** (Berlin 2026-10-25, 02:30 local):
+   - `guess = 02:30 UTC`
+   - `off1 = offsetAt(02:30 UTC) = 60`
+   - `utc1 = 01:30 UTC`
+   - `off2 = offsetAt(01:30 UTC) = 60`
+   - `off1 === off2` → check earlier:
+   - `off_earlier = offsetAt(00:30 UTC) = 120` (before 01:00 UTC, still CEST)
+   - `off_earlier (120) > off2 (60)` → return `guess - 120*60000 = 02:30 - 02:00 = 00:30 UTC` ✓
+
+   **Gap case** (Berlin 2026-03-29, 02:30 local):
+   - Transition at 01:00 UTC (CET→CEST, offset goes from 60 to 120).
+   - `guess = 02:30 UTC`
+   - `off1 = offsetAt(02:30 UTC) = 120`
+   - `utc1 = 02:30 - 02:00 = 00:30 UTC`
+   - `off2 = offsetAt(00:30 UTC) = 60`
+   - `off1 (120) > off2 (60)` → gap → return `guess - off2 * 60000 = 02:30 - 01:00 = 01:30 UTC`
+   - Expected: 02:30 doesn't exist, shift to 03:30 local = 01:30 UTC. ✓
+
+   **West gap case** (test says expected `2026-03-08T07:30:00.000Z`):
+   - This is probably a US timezone (e.g., America/New_York). DST starts on 2026-03-08.
+   - US Eastern: EST (UTC-5) → EDT (UTC-4). Transition at 02:00 local EST = 07:00 UTC.
+   - 02:30 local doesn't exist (gap from 02:00 to 03:00). Shift to 03:30 EDT = 07:30 UTC.
+   - `guess = Date.UTC(2026, 2, 8, 2, 30) = 2026-03-08T02:30:00.000Z`
+   - `off1 = offsetAt(02:30 UTC)`: Before 07:00 UTC, still EST. Offset = -300. `off1 = -300`.
+   - `utc1 = 02:30 - (-5:00) = 02:30 + 05:00 = 07:30 UTC`
+   - `off2 = offsetAt(07:30 UTC)`: After 07:00 UTC, now EDT. Offset = -240. `off2 = -240`.
+   - `off1 (-300) < off2 (-240)` → overlap? No! This is a gap!
+   
+   Wait, I need to reconsider. For western timezones, offsets are negative. 
+   - Before transition: EST = UTC-5, so offset = -300 minutes.
+   - After transition: EDT = UTC-4, so offset = -240 minutes.
+   - `off1 = -300, off2 = -240`. `off1 < off2`.
+   
+   But this is a gap (spring forward), not an overlap! The local time 02:30 doesn't exist.
+   
+   My original logic was:
+   - `off1 > off2` → gap
+   - `off1 < off2` → overlap
+   
+   But with negative offsets, this is reversed! For western timezones:
+   - Gap (spring forward): offset increases (e.g., -300 → -240). So `off1 < off2`.
+   - Overlap (fall back): offset decreases (e.g., -240 → -300). So `off1 > off2`.
+   
+   Hmm, that's the opposite of what I had. Let me think again...
+
+   Actually no. Let me re-think the semantics.
+
+   The offset is defined as `local - UTC`. So:
+   - EST: local = UTC + (-5h), offset = -300 min
+   - EDT: local = UTC + (-4h), offset = -240 min
+   
+   Spring forward (EST → EDT): offset goes from -300 to -240 (increases).
+   Fall back (EDT → EST): offset goes from -240 to -300 (decreases).
+   
+   For the gap case (spring forward):
+   - `guess = 02:30 UTC`
+   - At `guess`: Before transition (07:00 UTC), offset = -300. `off1 = -300`.
+   - `utc1 = guess - off1*60000 = 02:30 + 05:00 = 07:30 UTC`
+   - At `utc1 = 07:30 UTC`: After transition, offset = -240. `off2 = -240`.
+   - `off1 (-300) < off2 (-240)`: This indicates a gap!
+   
+   For the overlap case (fall back, e.g., US Eastern 2026-11-01, 01:30 local):
+   - EDT → EST at 02:00 local EDT = 06:00 UTC.
+   - `guess = Date.UTC(2026, 10, 1, 1, 30) = 2026-11-01T01:30:00.000Z`
+   - At `guess = 01:30 UTC`: Before 06:00 UTC, still EDT. Offset = -240. `off1 = -240`.
+   - `utc1 = 01:30 - (-4:00) = 01:30 + 04:00 = 05:30 UTC`
+   - At `05:30 UTC`: Before 06:00 UTC, still EDT. Offset = -240. `off2 = -240`.
+   - `off1 === off2` → returns `05:30 UTC`.
+   - But expected earlier: 01:30 local EDT = 05:30 UTC. And 01:30 local EST = 06:30 UTC. Earlier is 05:30. ✓
+   
+   Hmm, so for western timezones, the overlap case might work correctly with the simple two-iteration approach because the guess is before the transition.
+
+   OK so the problem is specifically:
+   1. For **overlaps in eastern timezones** (like Berlin), the guess `Date.UTC(y, mo, d, HH, MM)` can fall after the transition, causing convergence to the wrong (later) occurrence.
+   2. For **gaps in western timezones**, the sign comparison is different.
+
+   Let me reconsider the logic. The key insight:
+
+   After computing `utc1 = guess - off1 * 60000` and `off2 = offsetAt(utc1)`:
+   - If `off1 === off2`: The answer is `utc1`. BUT for overlaps, there might be an earlier answer.
+   - If `off1 !== off2`: There's a transition between `guess` and `utc1`.
+     - The "correct" answer depends on whether it's a gap or overlap.
+     - If the transition is a gap (spring forward): The local time doesn't exist. We want to shift forward. The shifted time is `guess - off2 * 60000` (using the post-transition offset).
+     - If the transition is an overlap (fall back): The local time exists twice. We want the earlier one. The earlier one is `guess - off_early * 60000` where `off_early` is the pre-transition (larger) offset.
+
+   How to distinguish gap from overlap when `off1 !== off2`?
+   - Gap: offset increases (spring forward). `off2 > off1`.
+   - Overlap: offset decreases (fall back). `off2 < off1`.
+   
+   Wait, let me verify:
+   - Berlin spring: CET (+60) → CEST (+120). `off2 > off1` → gap. ✓
+   - Berlin fall: CEST (+120) → CET (+60). `off2 < off1` → overlap. ✓
+   - US spring: EST (-300) → EDT (-240). `off2 > off1` → gap. ✓
+   - US fall: EDT (-240) → EST (-300). `off2 < off1` → overlap. ✓
+
+   So the rule is:
+   - `off2 > off1` → gap → shift forward: return `guess - off2 * 60000`
+   - `off2 < off1` → overlap → take earlier: return `guess - off2 * 60000` (off2 is the smaller offset, but for overlap we want the larger one...)
+   
+   Hmm wait. For overlap, `off2 < off1` means off2 is the smaller (post-transition) offset. But we want the earlier UTC, which uses the larger (pre-transition) offset = off1.
+   
+   So for overlap: return `guess - off1 * 60000`? Let me check:
+   - Berlin fall 02:30: `guess = 02:30 UTC`, `off1 = 60` (at 02:30 UTC, we're in CET), `utc1 = 01:30 UTC`, `off2 = 60`. `off1 === off2`, so this case doesn't trigger.
+   
+   That's the problem again. The two-iteration approach doesn't detect the overlap for Berlin.
+
+   OK, I think the cleanest solution is:
+
+   **Robust approach**:
+   1. Compute `guess = Date.UTC(y, mo, d, HH, MM)`
+   2. `off1 = offsetAt(guess)`
+   3. `utc1 = guess - off1 * 60000`
+   4. `off2 = offsetAt(utc1)`
+   5. If `off1 === off2`: 
+      - This could still be an overlap case (if guess is in the "second" region).
+      - Check if there's an earlier valid UTC by probing before: `off_before = offsetAt(utc1 - 3600000)` (or `guess - 3600000`).
+      - If `off_before > off2`: There's a transition, and the earlier occurrence uses `off_before`. Return `guess - off_before * 60000`.
+      - Else: Return `utc1`.
+   6. If `off2 > off1` (gap): Return `guess - off2 * 60000`
+   7. If `off2 < off1` (overlap detected): Return `guess - off1 * 60000`
+
+   Let me verify:
+
+   **Berlin overlap 02:30 on 2026-10-25**:
+   - `guess = 02:30 UTC`
+   - `off1 = offsetAt(02:30 UTC) = 60` (CET, after transition at 01:00 UTC)
+   - `utc1 = 01:30 UTC`
+   - `off2 = offsetAt(01:30 UTC) = 60` (CET)
+   - `off1 === off2` → check earlier:
+   - `off_before = offsetAt(00:30 UTC) = 120` (CEST, before transition)
+   - `off_before (120) > off2 (60)` → return `guess - 120*60000 = 02:30 - 02:00 = 00:30 UTC` ✓
+
+   **US gap 02:30 on 2026-03-08** (expected 07:30 UTC):
+   - `guess = Date.UTC(2026, 2, 8, 2, 30) = 02:30 UTC`
+   - `off1 = offsetAt(02:30 UTC)`: Before 07:00 UTC transition, EST. Offset = -300.
+   - `utc1 = 02:30 - (-5:00) = 07:30 UTC`
+   - `off2 = offsetAt(07:30 UTC)`: After 07:00 UTC, EDT. Offset = -240.
+   - `off2 (-240) > off1 (-300)` → gap → return `guess - off2*60000 = 02:30 - (-4:00) = 06:30 UTC`
+   
+   But expected is 07:30 UTC! That's wrong.
+
+   Hmm. Let me reconsider. For a gap, the local time 02:30 doesn't exist. The "shift forward" means the local clock jumps from 02:00 to 03:00, so 02:30 → 03:30. 03:30 EDT = 03:30 - (-4:00) = 07:30 UTC. So the expected answer is 07:30 UTC.
+
+   `guess - off2 * 60000 = 02:30 - (-240 min) = 02:30 + 4:00 = 06:30 UTC`. That's wrong.
+
+   What about `guess - off1 * 60000`? `= 02:30 - (-300 min) = 02:30 + 5:00 = 07:30 UTC`. That's correct!
+
+   Hmm, so for gaps, the correct formula is `guess - off1 * 60000` (= `utc1`), not `guess - off2 * 60000`.
+
+   Let me re-derive:
+   - Gap: Spring forward. Offset goes from `off_old` to `off_new` where `off_new > off_old`.
+   - Local time `L` is in the gap. The "shifted" time is `L + (off_new - off_old)` in local time, which in the new zone is at UTC = `L - off_new` (since after the transition, the offset is `off_new`).
+   
+   Wait, no. Let me think again.
+   
+   If the clock jumps from 02:00 to 03:00, and we want 02:30 "shifted forward", we get 03:30 local (in the new timezone). 03:30 local with offset `off_new` = `03:30 - off_new` UTC.
+   
+   For Berlin: 03:30 CEST = 03:30 - 2:00 = 01:30 UTC.
+   For US: 03:30 EDT = 03:30 - (-4:00) = 07:30 UTC.
+   
+   So the formula for gap is: `shifted_local - off_new` where `shifted_local = L + gap_size` and `gap_size = off_new - off_old`.
+   
+   `shifted_local = L + off_new - off_old`
+   `UTC = shifted_local - off_new = L + off_new - off_old - off_new = L - off_old`
+   
+   So `UTC = L - off_old`! Where `L` is the desired local time expressed as a UTC-like number (= `guess`).
+   
+   So for a gap: return `guess - off_old * 60000`.
+   - `off_old` is the offset BEFORE the transition.
+   
+   In our two-iteration:
+   - `off1 = offsetAt(guess)`: This could be either old or new depending on where guess falls.
+   - `off2 = offsetAt(utc1)`: This is the "other" one.
+   
+   For Berlin gap (02:30 on 2026-03-29):
+   - Transition at 01:00 UTC, offset goes from 60 to 120.
+   - `guess = 02:30 UTC`
+   - `off1 = offsetAt(02:30 UTC) = 120` (after transition, CEST)
+   - `utc1 = 02:30 - 02:00 = 00:30 UTC`
+   - `off2 = offsetAt(00:30 UTC) = 60` (before transition, CET)
+   - `off1 (120) > off2 (60)`: gap (off_new > off_old, here off_new = off1 = 120, off_old = off2 = 60)
+   - Return `guess - off_old * 60000 = guess - off2 * 60000 = 02:30 - 01:00 = 01:30 UTC` ✓
+   
+   For US gap (02:30 on 2026-03-08):
+   - Transition at 07:00 UTC, offset goes from -300 to -240.
+   - `guess = 02:30 UTC`
+   - `off1 = offsetAt(02:30 UTC) = -300` (before transition, EST)
+   - `utc1 = 02:30 - (-5:00) = 07:30 UTC`
+   - `off2 = offsetAt(07:30 UTC) = -240` (after transition, EDT)
+   - `off2 (-240) > off1 (-300)`: gap (off_new > off_old, here off_new = off2 = -240, off_old = off1 = -300)
+   - Return `guess - off_old * 60000 = guess - off1 * 60000 = 02:30 - (-5:00) = 07:30 UTC` ✓
+   
+   So for a gap, the formula is `guess - off_old * 60000` where `off_old` is the smaller offset (before spring forward).
+   - If `off1 > off2`: off_old = off2. Return `guess - off2 * 60000`.
+   - If `off2 > off1`: off_old = off1. Return `guess - off1 * 60000`.
+   - In both cases: `off_old = min(off1, off2)`. Return `guess - min(off1, off2) * 60000`.
+   
+   But wait, `guess - off_old * 60000` is just `utc1` in the first case and `guess - off1 * 60000` in the second case. Let me verify:
+   - Berlin: `utc1 = guess - off1 * 60000 = 02:30 - 02:00 = 00:30`. But we want `guess - off2 * 60000 = 02:30 - 01:00 = 01:30`. So it's NOT `utc1`.
+   - US: `utc1 = guess - off1 * 60000 = 02:30 + 05:00 = 07:30`. And `guess - off_old = guess - off1 = 07:30`. So it IS `utc1`.
+   
+   Hmm, so the formula `guess - min(off1, off2) * 60000`:
+   - Berlin: `min(120, 60) = 60`. `guess - 60*60000 = 02:30 - 01:00 = 01:30` ✓
+   - US: `min(-300, -240) = -300`. `guess - (-300)*60000 = 02:30 + 05:00 = 07:30` ✓
+   
+   Now for overlaps:
+   - We want the earlier UTC, which uses the larger offset (pre-transition offset for fall-back).
+   - `UTC = guess - max(off1, off2) * 60000`
+   
+   Berlin overlap: `max(60, 60) = 60`. `guess - 60*60000 = 01:30`. But we want 00:30!
+   
+   The problem persists for Berlin overlap because both off1 and off2 are 60.
+
+   OK so I really need the "probe earlier" approach for the overlap case. Let me combine everything:
+
+   **Final approach**:
+   1. `guess = Date.UTC(y, mo, d, HH, MM)`
+   2. `off1 = offsetAt(guess)`
+   3. `utc1 = guess - off1 * 60000`
+   4. `off2 = offsetAt(utc1)`
+   5. If `off1 === off2`:
+      - Check for a "hidden" overlap by probing before:
+      - `off_before = offsetAt(utc1 - 3600000)` (one hour earlier in UTC)
+      - If `off_before > off2`: There's an earlier occurrence. Return `guess - off_before * 60000`.
+      - Else: Return `utc1`.
+   6. If `off2 > off1` (gap, spring forward):
+      - Return `guess - off1 * 60000` (= `utc1`, using the pre-transition smaller offset)
+   7. If `off1 > off2` (overlap detected by iteration, fall back):
+      - Return `guess - off1 * 60000` (= `utc1`, using the pre-transition larger offset)
+   
+   Wait, for case 7: `off1 > off2` means the first offset is larger. For fall-back, the pre-transition offset is larger. So `off1` is the pre-transition offset, and `utc1 = guess - off1 * 60000` uses the pre-transition offset, giving the earlier UTC. ✓
+   
+   For case 6: `off2 > off1` means the second offset is larger. For spring-forward, the post-transition offset is larger. So `off2` is the post-transition offset, and `off1` is the pre-transition (smaller) offset. `utc1 = guess - off1 * 60000` uses the pre-transition offset.
+   
+   But we showed that for gaps, the correct answer is `guess - off_old * 60000 = guess - min(off1,off2) * 60000`.
+   - If `off2 > off1`: `min = off1`. `guess - off1 * 60000 = utc1`. ✓
+   - If `off1 > off2`: `min = off2`. `guess - off2 * 60000 ≠ utc1` (since `utc1 = guess - off1 * 60000`).
+   
+   Hmm, so for case 7 (`off1 > off2`), which is an overlap:
+   - The correct answer should be `guess - max(off1, off2) * 60000 = guess - off1 * 60000 = utc1`. ✓
+   
+   And for case 6 (`off2 > off1`), which is a gap:
+   - The correct answer should be `guess - min(off1, off2) * 60000 = guess - off1 * 60000 = utc1`. ✓
+   
+   Wait, so in both cases 6 and 7, the answer is `utc1 = guess - off1 * 60000`?!
+   
+   Let me double-check with the US gap:
+   - `off1 = -300, off2 = -240`. `off2 > off1`. Case 6 (gap).
+   - Return `utc1 = guess - off1 * 60000 = 02:30 + 05:00 = 07:30 UTC`. ✓
+   
+   Berlin gap:
+   - `off1 = 120, off2 = 60`. `off1 > off2`. Case 7.
+   - Return `utc1 = guess - off1 * 60000 = 02:30 - 02:00 = 00:30 UTC`.
+   - But expected is 01:30 UTC!
+   
+   ✗! This doesn't work for Berlin gap.
+   
+   Let me re-derive for Berlin gap:
+   - Berlin 2026-03-29, 02:30 local. Gap from 02:00 to 03:00.
+   - Transition at 01:00 UTC (CET +01 → CEST +02).
+   - `guess = 02:30 UTC`
+   - `off1 = offsetAt(02:30 UTC) = 120` (CEST, after transition)
+   - `utc1 = 02:30 - 02:00 = 00:30 UTC`
+   - `off2 = offsetAt(00:30 UTC) = 60` (CET, before transition)
+   - `off1 (120) > off2 (60)`: Case 7.
+   - `utc1 = 00:30 UTC`. But expected is 01:30 UTC.
+   
+   The expected 01:30 UTC corresponds to 03:30 CEST (03:30 - 02:00 = 01:30). That's the "shifted" local time.
+   
+   So for a gap, the formula is NOT `guess - off1 * 60000` when `off1 > off2`.
+   
+   Let me re-derive more carefully.
+   
+   For a gap:
+   - Pre-transition offset: `off_pre`
+   - Post-transition offset: `off_post`
+   - `off_post > off_pre` (spring forward always increases offset)
+   - The gap in local time is from `(transition_utc + off_pre)` to `(transition_utc + off_post)`.
+   - A local time `L` in the gap is "shifted" to `L + (off_post - off_pre)` in the post-transition zone.
+   - The UTC of the shifted time: `L + (off_post - off_pre) - off_post = L - off_pre`.
+   - So `UTC = L - off_pre` where `L = guess` (the local time expressed as UTC).
+   
+   For Berlin: `off_pre = 60`. `UTC = 02:30 - 01:00 = 01:30`. ✓
+   For US: `off_pre = -300`. `UTC = 02:30 - (-5:00) = 07:30`. ✓
+   
+   So for a gap: `UTC = guess - off_pre * 60000` where `off_pre = min(off1, off2)`.
+   
+   For an overlap:
+   - Pre-transition offset: `off_pre`
+   - Post-transition offset: `off_post`
+   - `off_post < off_pre` (fall back always decreases offset)
+   - The overlap in local time is from `(transition_utc + off_post)` to `(transition_utc + off_pre)`.
+   - A local time `L` in the overlap maps to two UTC times: `L - off_pre` and `L - off_post`.
+   - The earlier UTC is `L - off_pre` (since `off_pre > off_post`, subtracting more gives smaller result).
+   - So `UTC = guess - off_pre * 60000` where `off_pre = max(off1, off2)`.
+   
+   For Berlin overlap: `off_pre = max(60, 60) = 60` (but we need 120!).
+   
+   The problem is that when both off1 and off2 are 60, we can't detect the overlap. We need the probe.
+   
+   OK so let me summarize the correct logic:
+
+   1. `guess = Date.UTC(y, mo, d, HH, MM)`
+   2. `off1 = offsetAt(guess)`
+   3. `utc1 = guess - off1 * 60000`
+   4. `off2 = offsetAt(utc1)`
+   5. If `off1 === off2`:
+      - Normal case OR hidden overlap (Berlin autumn).
+      - Probe: `off_early = offsetAt(guess - 3600000)` (or `utc1 - 3600000`, need to pick the right probe)
+      - If `off_early > off2`: Hidden overlap. Return `guess - off_early * 60000`.
+      - Else: Return `utc1`.
+   6. If `off2 > off1`: Gap (spring forward). `off_pre = off1` (the smaller one). Return `guess - off1 * 60000` (= `utc1`).
+   7. If `off1 > off2`: Overlap detected (fall back). `off_pre = off1` (the larger one). Return `guess - off1 * 60000` (= `utc1`).
+   
+   Wait, for case 6: `off2 > off1`, `off_pre = off1` (smaller). `guess - off1 * 60000 = utc1`.
+   - US gap: `utc1 = 07:30`. ✓
+   
+   For case 7: `off1 > off2`, `off_pre = off1` (larger). `guess - off1 * 60000 = utc1`.
+   - But what's an example where case 7 actually happens?
+   - US fall back 01:30 on 2026-11-01:
+     - Transition at 06:00 UTC (EDT -240 → EST -300).
+     - `guess = 01:30 UTC`
+     - `off1 = offsetAt(01:30 UTC) = -240` (EDT, before transition)
+     - `utc1 = 01:30 - (-4:00) = 05:30 UTC`
+     - `off2 = offsetAt(05:30 UTC) = -240` (EDT, before 06:00 UTC)
+     - `off1 === off2` → goes to case 5.
+     - Probe: `off_early = offsetAt(05:30 - 1h = 04:30 UTC) = -240` (still EDT).
+     - `off_early (-240) > off2 (-240)`? No. Return `utc1 = 05:30 UTC`.
+     - But expected earlier: 01:30 EDT = 05:30 UTC. And 01:30 EST = 06:30 UTC. Earlier is 05:30. ✓
+   
+   Hmm, so for US fall back, the "earlier" answer is actually the one that the simple algorithm gives. The issue is only with eastern timezones where the guess can be in the "second" region.
+   
+   Let me think about when case 7 (`off1 > off2`) actually occurs:
+   - This happens when `guess` is in the "first" region (pre-transition, larger offset) and `utc1` lands in the "second" region (post-transition, smaller offset).
+   - For fall back: pre = larger, post = smaller. `off1 > off2` means guess is in pre, utc1 is in post.
+   - Example: Berlin 02:30 on 2026-10-25.
+     - `guess = 02:30 UTC`. At 02:30 UTC, we're in CET (post, +60). `off1 = 60`.
+     - `utc1 = 01:30 UTC`. At 01:30 UTC, we're in CET (post, +60). `off2 = 60`.
+     - `off1 === off2`. Goes to case 5.
+   
+   So for Berlin, case 7 never triggers. The issue is always case 5 with a hidden overlap.
+   
+   What about a case where `guess` is in the "pre" region for a fall-back?
+   - US fall back: pre = EDT (-240), post = EST (-300).
+   - For `guess` to be in the pre region: `guess` must be before 06:00 UTC.
+   - `guess = Date.UTC(2026, 10, 1, 1, 30) = 01:30 UTC`. This is before 06:00 UTC. `off1 = -240`.
+   - `utc1 = 01:30 + 04:00 = 05:30 UTC`. Still before 06:00. `off2 = -240`.
+   - `off1 === off2`. Case 5. Probe: `offsetAt(04:30 UTC) = -240`. No overlap detected. Returns 05:30. ✓ (This IS the earlier one.)
+   
+   What about a local time that's in the "post" region for US?
+   - Local 01:30 EST = 06:30 UTC.
+   - `guess = 01:30 UTC`. `off1 = -240` (EDT). `utc1 = 05:30`. `off2 = -240`. Same as above.
+   - The algorithm gives 05:30 UTC = 01:30 EDT, which is the earlier occurrence. ✓
+   
+   OK so for US, the algorithm works fine. The problem is specifically with eastern timezones and fall-back.
+   
+   Now, for the "probe" in case 5, I need to be careful about what I probe. Let me use `offsetAt(guess - 3600000)`:
+   
+   Berlin overlap:
+   - `guess = 02:30 UTC`
+   - `off_early = offsetAt(01:30 UTC) = 60` (CET, after transition at 01:00 UTC)
+   - `off_early (60) > off2 (60)`? No. Returns `utc1 = 01:30 UTC`. ✗
+   
+   That doesn't work either! The probe at 01:30 UTC is still in CET.
+   
+   I need to probe further back. Maybe `offsetAt(guess - 7200000)` (2 hours)?
+   - `off_early = offsetAt(00:30 UTC) = 120` (CEST, before transition at 01:00 UTC). ✓
+   
+   But this is fragile. What if the transition is more than 2 hours away?
+   
+   A better approach: Probe at `utc1 - 3600000` or even `utc1 - 7200000`.
+   
+   Actually, for the overlap case, the transition is at most 1 hour (or 30 min for some timezones) before the "first" occurrence. The "first" occurrence is at `guess - off_pre * 60000`. For Berlin, `off_pre = 120`, so the first occurrence is at `02:30 - 02:00 = 00:30 UTC`. The transition is at 01:00 UTC. So the gap between the first occurrence and the transition is at most the size of the overlap (1 hour).
+   
+   A safer probe: Check `offsetAt(utc1 - 3600000)`:
+   - Berlin: `utc1 = 01:30 UTC`. Probe at `00:30 UTC` → offset = 120. `120 > 60`. Detected! ✓
+   
+   Let me also check that this doesn't cause false positives:
+   - Normal case (no transition): `utc1` and `utc1 - 1h` should have the same offset. ✓
+   - Gap case: We don't reach case 5 for gaps (they trigger case 6). ✓
+   
+   What about a case where `utc1 - 1h` crosses a different (unrelated) transition? That shouldn't happen because transitions are at most a few hours apart and `utc1` is close to `guess`.
+   
+   Actually, I realize I should probe at `guess - 3600000` instead of `utc1 - 3600000`. Let me check:
+   - Berlin: `guess = 02:30 UTC`. Probe at `01:30 UTC` → offset = 60. `60 > 60`? No. ✗
+   
+   So `guess - 3600000` doesn't work for Berlin. `utc1 - 3600000` does.
+   
+   But wait, what if there's a case where `utc1 - 3600000` gives a false positive? Let's think...
+   - If we're in a normal case (no transition near), then `utc1 - 1h` should have the same offset as `utc1`. So `off_early === off2`. No false positive.
+   - If we're in a gap case, we don't reach case 5.
+   - The only case where `off_early > off2` is when there's a fall-back transition between `utc1 - 1h` and `utc1`.
+   
+   Actually, there could be a subtle issue: what if the desired local time is just after a fall-back transition, and the probe accidentally detects the transition but the desired time is NOT in the overlap? For example, local 03:30 on the fall-back day:
+   - Berlin 2026-10-25, 03:30 local.
+   - `guess = 03:30 UTC`
+   - `off1 = offsetAt(03:30 UTC) = 60` (CET)
+   - `utc1 = 03:30 - 01:00 = 02:30 UTC`
+   - `off2 = offsetAt(02:30 UTC) = 60` (CET)
+   - `off1 === off2` → case 5.
+   - Probe: `off_early = offsetAt(01:30 UTC) = 60` (CET, after 01:00 UTC transition).
+   - `60 > 60`? No. Returns `02:30 UTC` = 03:30 CET. ✓
+   
+   What about local 02:00 on the fall-back day?
+   - `guess = 02:00 UTC`
+   - `off1 = offsetAt(02:00 UTC) = 60` (CET)
+   - `utc1 = 02:00 - 01:00 = 01:00 UTC`
+   - `off2 = offsetAt(01:00 UTC)`: At exactly 01:00 UTC, the transition happens. This is the boundary. Depending on implementation, it could be 120 or 60.
+   - If `off2 = 120`: `off1 (60) < off2 (120)`. Case 7 (overlap). Return `guess - off1 * 60000 = 01:00 UTC` = 03:00 CET.
+   - Hmm, 02:00 local on fall-back day: It exists twice (02:00 CEST = 00:00 UTC, and 02:00 CET = 01:00 UTC). Earlier is 00:00 UTC.
+   - But we got 01:00 UTC. Wrong!
+   
+   Actually wait, `guess - off1 * 60000 = 02:00 - 01:00 = 01:00 UTC`. And 02:00 CEST = 00:00 UTC. So we need `guess - 120*60000 = 00:00 UTC`.
+   
+   Hmm, this is getting complicated. Let me think about a more robust approach.
+   
+   **Alternative robust approach**: 
+   
+   For a given local time, try multiple candidate UTC times and pick the right one:
+   1. `guess = Date.UTC(y, mo, d, HH, MM)`
+   2. `off = offsetAt(guess)`
+   3. `candidate = guess - off * 60000`
+   4. `off2 = offsetAt(candidate)`
+   5. If `off === off2`: candidate is valid.
+   6. If `off !== off2`: 
+      - `candidate2 = guess - off2 * 60000`
+      - `off3 = offsetAt(candidate2)`
+      - If `off2 === off3`: candidate2 is valid.
+      - Now we might have two valid candidates. Pick the earlier one for overlaps, or the shifted one for gaps.
+   
+   Actually, let me think about this more carefully. The standard approach used in libraries like `luxon` or `date-fns` is:
+
+   For local → UTC:
+   1. Compute an initial estimate.
+   2. Iterate: `utc = local - offset(utc)`.
+   3. If it converges, done.
+   4. If not, determine if it's a gap or overlap and handle accordingly.
+   
+   The key issue is that for overlaps, the iteration might converge to the wrong (later) answer.
+   
+   **My final approach**:
+   
+   ```
+   function toUtc(y, mo, d):
+     guess = Date.UTC(y, mo, d, uhr, min)
+     off1 = offsetAt(guess)
+     utc1 = guess - off1 * 60000
+     off2 = offsetAt(utc1)
+     
+     if off1 === off2:
+       // Could be normal or hidden overlap
+       // Check if there's a transition just before utc1
+       off_before = offsetAt(utc1 - 3600000)
+       if off_before > off2:
+         // Hidden overlap: the earlier occurrence uses off_before
+         return guess - off_before * 60000
+       return utc1
+     else if off2 > off1:
+       // Gap (spring forward): local time doesn't exist
+       // Shift forward: use the pre-transition offset (off1, the smaller one)
+       return guess - off1 * 60000  // = utc1
+     else:
+       // off1 > off2: Overlap detected by iteration
+       // Fall back: local time exists twice, take earlier (use off1, the larger one)
+       return guess - off1 * 60000  // = utc1
+   ```
+   
+   Wait, for the gap case (`off2 > off1`), I return `utc1 = guess - off1 * 60000`. Let me verify:
+   - Berlin gap: `off1 = 120, off2 = 60`. `off2 < off1`, so this is case 3 (overlap). But it's actually a gap!
+   
+   Hmm, I'm confusing myself. Let me re-derive the sign convention.
+   
+   For spring forward (gap):
+   - Berlin: offset goes from 60 to 120. The "new" offset is larger.
+   - If `guess` is after the transition: `off1 = 120` (new). `utc1` is before the transition. `off2 = 60` (old). `off1 > off2`.
+   - If `guess` is before the transition: `off1 = 60` (old). `utc1` is after the transition. `off2 = 120` (new). `off1 < off2`.
+   
+   For fall back (overlap):
+   - Berlin: offset goes from 120 to 60. The "new" offset is smaller.
+   - If `guess` is before the transition (in "old" zone): `off1 = 120` (old). `utc1` might be in "new" zone. `off2 = 60` (new). `off1 > off2`.
+   - If `guess` is after the transition (in "new" zone): `off1 = 60` (new). `utc1` is in "new" zone. `off2 = 60` (new). `off1 === off2`.
+   
+   So:
+   - `off1 > off2`: Could be either a gap (guess after transition) or an overlap (guess before transition).
+   - `off1 < off2`: Must be a gap (guess before transition, spring forward).
+   - `off1 === off2`: Could be normal or a hidden overlap (guess after transition, fall back).
+   
+   How to distinguish gap from overlap when `off1 > off2`?
+   - For a gap: `off1` is the post-transition (larger) offset, `off2` is the pre-transition (smaller) offset. The transition is spring forward.
+   - For an overlap: `off1` is the pre-transition (larger) offset, `off2` is the post-transition (smaller) offset. The transition is fall back.
+   - In both cases, `off1 > off2`. The difference is which side of the transition `guess` is on.
+   
+   For a gap (spring forward), `guess` is after the transition (in the new zone with larger offset). The "correct" answer is to shift the local time forward, which means using the pre-transition (smaller) offset: `guess - off2 * 60000`.
+   
+   For an overlap (fall back), `guess` is before the transition (in the old zone with larger offset). The "correct" answer is to take the earlier occurrence, which uses the pre-transition (larger) offset: `guess - off1 * 60000`.
+   
+   But both give `guess - (larger offset) * 60000` and `guess - (smaller offset) * 60000` respectively. And `off1` is the larger one in both cases.
+   
+   So:
+   - Gap: return `guess - off2 * 60000` (smaller offset = pre-transition for spring forward)
+   - Overlap: return `guess - off1 * 60000` (larger offset = pre-transition for fall back)
+   
+   But how do I distinguish them? I need to know whether it's a spring forward or fall back.
+   
+   One way: Check if `off2 > off1` means spring forward (offset increases). If the transition between `utc1` and `guess` is a spring forward, it's a gap. If it's a fall back, it's an overlap.
+   
+   Actually, `off2 > off1` can't happen in case `off1 > off2` (they're contradictory). Let me think differently.
+   
+   The transition direction:
+   - Spring forward: offset increases. So if `off_at_transition_start < off_at_transition_end`.
+   - Fall back: offset decreases.
+   
+   In our case with `off1 > off2`:
+   - If `guess` is after a spring-forward transition: `off1` is post (larger), `off2` is pre (smaller). The transition is spring forward. It's a gap.
+   - If `guess` is before a fall-back transition: `off1` is pre (larger), `off2` is post (smaller). The transition is fall back. It's an overlap.
+   
+   How to tell? Check the time relative to the transition. Actually, I can check: is `guess` in the "new" zone or "old" zone?
+   
+   For spring forward: `guess` is in the new zone (after transition). `off1` is the new (larger) offset.
+   For fall back: `guess` is in the old zone (before transition). `off1` is the old (larger) offset.
+   
+   Hmm, in both cases `off1` is the larger offset. I can't distinguish by the offset values alone.
+   
+   I need additional information. One approach: Check if `utc1` (the candidate) actually represents the desired local time.
+   
+   - For gap: `utc1 = guess - off1 * 60000`. The local time at `utc1` is `utc1 + off2 * 60000 = guess - off1 * 60000 + off2 * 60000 = guess - (off1 - off2) * 60000`. This is NOT equal to `guess` (since `off1 ≠ off2`). The local time at `utc1` is `guess - (off1 - off2) * 60000`, which is before `guess`. So `utc1` doesn't represent the desired local time.
+   - The correct answer for a gap is `guess - off2 * 60000`. Local time at this: `guess - off2 * 60000 + off2 * 60000 = guess`. Wait, that's the local time at `guess - off2 * 60000` using offset `off2`. But `off2` is the offset at `utc1`, not at `guess - off2 * 60000`.
+   
+   Actually, let me verify: `guess - off2 * 60000` for Berlin gap:
+   - `guess = 02:30 UTC`, `off2 = 60`.
+   - `02:30 - 01:00 = 01:30 UTC`.
+   - Local time at 01:30 UTC with offset 120 (CEST, since 01:30 UTC is after the 01:00 UTC transition): 03:30. ✓ (shifted from 02:30 by 1 hour)
+   
+   For overlap: `guess - off1 * 60000` for Berlin:
+   - But `off1 = off2 = 60` in the hidden overlap case. So this is the case 5 situation.
+   
+   OK let me try yet another approach. I think the cleanest solution is:
+
+   **Approach: Try both candidate offsets and pick the right one.**
+   
+   ```
+   function toUtc(y, mo, d):
+     guess = Date.UTC(y, mo, d, uhr, min)
+     
+     // Get the offset at guess
+     off1 = offsetAt(guess)
+     utc1 = guess - off1 * 60000
+     
+     // Verify
+     off2 = offsetAt(utc1)
+     
+     if off1 === off2:
+       // Normal case, but check for hidden overlap
+       // Try the "other side" by using a probe
+       off_probe = offsetAt(utc1 - 3600000)
+       if off_probe > off2:
+         // There's a fall-back transition just before utc1
+         // The earlier occurrence uses off_probe
+         result = guess - off_probe * 60000
+         // Verify: the local time at result should be our desired time
+         return result
+       return utc1
+     else if off1 > off2:
+       // Could be gap or overlap
+       // Try both: guess - off1*60000 (= utc1) and guess - off2*60000
+       // For gap: the local time at utc1 is NOT our desired time (it's shifted back)
+       //   → correct is guess - off2*60000
+       // For overlap: the local time at utc1 IS our desired time
+       //   → correct is utc1 (= guess - off1*60000, using the larger/earlier offset)
+       // Distinguish: check local time at utc1
+       localAtUtc1 = utc1 + off2 * 60000
+       if localAtUtc1 !== guess:
+         // Gap: local time doesn't exist, shift forward
+         return guess - off2 * 60000
+       else:
+         // Overlap: take the earlier one (utc1 uses the larger offset)
+         return utc1
+     else:
+       // off1 < off2: Must be a gap (spring forward, guess before transition)
+       // The local time doesn't exist, shift forward
+       return guess - off2 * 60000
+   ```
+   
+   Wait, `localAtUtc1 = utc1 + off2 * 60000`:
+   - `utc1 = guess - off1 * 60000`
+   - `localAtUtc1 = guess - off1 * 60000 + off2 * 60000 = guess - (off1 - off2) * 60000`
+   - Since `off1 > off2`, `localAtUtc1 < guess`. So `localAtUtc1 !== guess` (unless `off1 === off2`, which we've excluded).
+   - So the condition `localAtUtc1 !== guess` is ALWAYS true when `off1 > off2`!
+   
+   That means for `off1 > off2`, we always return `guess - off2 * 60000`. Let me check:
+   
+   Berlin gap: `guess - off2 * 60000 = 02:30 - 01:00 = 01:30 UTC`. ✓
+   US gap: `guess - off2 * 60000 = 02:30 - (-4:00) = 06:30 UTC`. ✗ (expected 07:30)
+   
+   Hmm. US gap: `off1 = -300, off2 = -240`. `off1 < off2` (since -300 < -240). So this goes to the `else` branch: `return guess - off2 * 60000 = 02:30 - (-4:00) = 06:30 UTC`. Still wrong.
+   
+   Wait, I think I made an error. Let me recheck.
+   
+   US gap (spring forward, 2026-03-08):
+   - EST (UTC-5) → EDT (UTC-4). Transition at 02:00 local EST = 07:00 UTC.
+   - `guess = Date.UTC(2026, 2, 8, 2, 30) = 2026-03-08T02:30:00.000Z`
+   - `off1 = offsetAt(02:30 UTC)`: 02:30 UTC is before 07:00 UTC, so still EST. Offset = -5*60 = -300.
+   - `utc1 = 02:30 - (-300)*60000 = 02:30 + 5:00 = 07:30 UTC`
+   - `off2 = offsetAt(07:30 UTC)`: After 07:00 UTC, EDT. Offset = -4*60 = -240.
+   - `off1 (-300) < off2 (-240)`: Goes to `else` branch.
+   - `return guess - off2 * 60000 = 02:30 - (-240)*60000 = 02:30 + 4:00 = 06:30 UTC`
+   - But expected is 07:30 UTC!
+   
+   So `guess - off2 * 60000` is wrong for US gap. The correct formula for a gap is `guess - off_pre * 60000` where `off_pre` is the pre-transition offset.
+   
+   For US gap: `off_pre = -300` (EST). `guess - (-300)*60000 = 02:30 + 5:00 = 07:30 UTC`. ✓
+   
+   For Berlin gap: `off_pre = 60` (CET). `guess - 60*60000 = 02:30 - 01:00 = 01:30 UTC`. ✓
+   
+   So the formula for a gap is: `guess - off_pre * 60000` where `off_pre = min(off1, off2)`.
+   - US: `min(-300, -240) = -300`. `guess - (-300)*60000 = 07:30`. ✓
+   - Berlin: `min(120, 60) = 60`. `guess - 60*60000 = 01:30`. ✓
+   
+   And the formula for an overlap (earlier) is: `guess - off_pre * 60000` where `off_pre = max(off1, off2)`.
+   - Berlin overlap: `max(60, 60) = 60`. `guess - 60*60000 = 01:30`. But expected is 00:30!
+   
+   Again, the hidden overlap problem.
+   
+   OK, let me just combine everything. The logic should be:
+
+   1. Compute `guess`, `off1`, `utc1`, `off2`.
+   2. If `off1 === off2`:
+      a. Probe `off_probe = offsetAt(utc1 - 3600000)`.
+      b. If `off_probe > off2`: Hidden overlap. Return `guess - off_probe * 60000`.
+      c. Else: Return `utc1`.
+   3. If `off1 !== off2`:
+      a. Determine if it's a gap or overlap:
+         - `off_min = min(off1, off2)`, `off_max = max(off1, off2)`.
+         - A gap means the local time doesn't exist. The "shifted" time uses `off_min` (the pre-spring-forward offset).
+         - An overlap means the local time exists twice. The earlier time uses `off_max` (the pre-fall-back offset).
+         - How to distinguish? 
+         - Check: does the local time at `guess - off_min * 60000` equal our desired time?
+           - `localAtGuessMinusOffMin = (guess - off_min * 60000) + offsetAt(guess - off_min * 60000)`
+           - If this equals `guess` (i.e., the desired local time), then `off_min` is a valid offset for this local time.
+         - Similarly for `off_max`.
+      
+      This is getting too complicated. Let me think of a simpler approach.
+   
+   **Simpler approach**: Just try both `guess - off1 * 60000` and `guess - off2 * 60000` (and maybe a third candidate), verify which one(s) give the correct local time, and pick the right one.
+   
+   ```
+   function toUtc(y, mo, d):
+     guess = Date.UTC(y, mo, d, uhr, min)
+     off1 = offsetAt(guess)
+     utc1 = guess - off1 * 60000
+     off2 = offsetAt(utc1)
+     
+     // Candidate 1: using off1
+     c1 = guess - off1 * 60000
+     // Candidate 2: using off2  
+     c2 = guess - off2 * 60000
+     
+     // For each candidate, check if the local time matches
+     // Local time at c1: c1 + offsetAt(c1) should give "guess" (in UTC representation)
+     // Actually, local time at c is: c + offsetAt(c) * 60000
+     // We want this to equal guess.
+     
+     // c1 + off1 * 60000 = guess - off1 * 60000 + off1 * 60000 = guess. ✓ (always)
+     // But offsetAt(c1) might not be off1!
+     local_c1 = c1 + offsetAt(c1) * 60000
+     // If local_c1 === guess, c1 is valid.
+     // But local_c1 = c1 + off2 * 60000 = guess - off1 * 60000 + off2 * 60000
+     // = guess - (off1 - off2) * 60000
+     // This equals guess only if off1 === off2.
+     
+     // Similarly, c2 + offsetAt(c2) * 60000
+     // offsetAt(c2) could be off1 or off2 or something else.
+     // c2 = guess - off2 * 60000
+     // If offsetAt(c2) = off1: local_c2 = guess - off2*60000 + off1*60000 = guess + (off1-off2)*60000 ≠ guess
+     // If offsetAt(c2) = off2: local_c2 = guess. ✓
+     
+     // So c2 is valid iff offsetAt(c2) === off2.
+     // And c1 is valid iff offsetAt(c1) === off1, i.e., off2 === off1.
+   ```
+   
+   This is getting circular. Let me try a completely different strategy.
+   
+   **Strategy: Use the "resolve by checking local time" approach.**
+   
+   For a given local time, find the UTC by:
+   1. Start with an initial guess.
+   2. Compute the UTC that corresponds to this local time.
+   3. Verify by converting back.
+   
+   The key insight: I can compute the UTC for a local time by using the offset at the UTC time, and iterating. But for overlaps, I need to find the EARLIER one.
+   
+   **New approach: Start from a time that's definitely before any transition.**
+   
+   ```
+   function toUtc(y, mo, d):
+     // Start from local midnight (approximately) and add the desired time
+     // This gives a UTC time that's likely before any transition on this day
+     
+     // Actually, a better approach: use the offset at local midnight as the "default"
+     // Then adjust for transitions.
+     
+     // Or: try multiple offsets and pick the right one.
+     // Get offsets at guess-2h, guess, guess+2h
+     off_before = offsetAt(guess - 7200000)
+     off_at = offsetAt(guess)
+     off_after = offsetAt(guess + 7200000)
+     
+     // If all the same: normal case
+     if off_before === off_at && off_at === off_after:
+       return guess - off_at * 60000
+     
+     // If there's a transition, figure out which type
+     // Try all distinct offsets
+     candidates = []
+     for off of [off_before, off_at, off_after] (unique):
+       utc = guess - off * 60000
+       // Verify: does this UTC give the desired local time?
+       actual_local = utc + offsetAt(utc) * 60000
+       if actual_local === guess:
+         candidates.push(utc)
+     
+     // Also check for gap (local time doesn't exist)
+     if candidates.length === 0:
+       // Gap: find the "shifted" time
+       // The local time is in a gap. Use the post-transition offset.
+       // Try each offset and see which one gives a local time that's "closest after"
+       ...
+     
+     if candidates.length === 1:
+       return candidates[0]
+     
+     if candidates.length >= 2:
+       // Overlap: return the earliest
+       return min(candidates)
+   ```
+   
+   This is more robust but more complex. Let me refine it.
+   
+   Actually, let me think about what offsets I need to try. For a given day, there are at most 2-3 distinct offsets (before transition, at transition, after transition). By probing at `guess - 2h`, `guess`, and `guess + 2h`, I should capture all relevant offsets.
+   
+   But for the gap case, no offset will give the exact local time. I need to handle that separately.
+   
+   Let me refine:
+   
+   ```
+   function toUtc(y, mo, d):
+     guess = Date.UTC(y, mo, d, uhr, min)
+     
+     // Collect distinct offsets around the guess
+     offsets = new Set()
+     offsets.add(offsetAt(guess - 3600000))
+     offsets.add(offsetAt(guess))
+     offsets.add(offsetAt(guess + 3600000))
+     
+     // Try each offset to find valid UTC times
+     valid = []
+     for off of offsets:
+       utc = guess - off * 60000
+       // Verify: the local time at this UTC should be our desired time
+       actual_off = offsetAt(utc)
+       if actual_off === off:
+         // This is a stable point: the offset at the UTC matches the one we used
+         // Verify the local time
+         local = utc + off * 60000  // = guess
+         valid.push(utc)
+     
+     if valid.length > 0:
+       // Return the earliest (for overlaps)
+       return min(valid)
+     
+     // No valid UTC found: gap (local time doesn't exist)
+     // The local time is in a gap. Shift forward.
+     // Use the post-transition (larger) offset to compute the shifted time
+     max_off = max(offsets)
+     return guess - max_off * 60000
+   ```
+   
+   Wait, let me check this.
+   
+   **Berlin gap (02:30 on 2026-03-29)**:
+   - `guess = 02:30 UTC`
+   - `offsetAt(00:30 UTC) = 60` (CET, before 01:00 UTC transition)
+   - `offsetAt(02:30 UTC) = 120` (CEST, after 01:00 UTC transition)
+   - `offsetAt(04:30 UTC) = 120` (CEST)
+   - Distinct offsets: {60, 120}
+   - Try off=60: `utc = 02:30 - 01:00 = 01:30 UTC`. `offsetAt(01:30 UTC) = 120 ≠ 60`. Not valid.
+   - Try off=120: `utc = 02:30 - 02:00 = 00:30 UTC`. `offsetAt(00:30 UTC) = 60 ≠ 120`. Not valid.
+   - No valid candidates. Gap.
+   - `max_off = 120`. Return `02:30 - 02:00 = 00:30 UTC`.
+   - But expected is 01:30 UTC!
+   
+   ✗. The "shifted" time for a gap should use the POST-transition offset to get the shifted local time, but then convert back to UTC using the same post-transition offset.
+   
+   Actually, the shifted local time is `02:30 + 1h = 03:30` (in CEST). 03:30 CEST = 03:30 - 02:00 = 01:30 UTC.
+   
+   So the formula is: `shifted_local - off_post` where `shifted_local = guess + gap_size` and `gap_size = off_post - off_pre`.
+   `= guess + (off_post - off_pre) - off_post = guess - off_pre`
+   
+   For Berlin: `off_pre = 60`. `02:30 - 01:00 = 01:30 UTC`. ✓
+   For US: `off_pre = -300`. `02:30 - (-5:00) = 07:30 UTC`. ✓
+   
+   So for a gap, the formula is `guess - off_pre * 60000` where `off_pre = min(off_pre, off_post) = min(offsets)`.
+   
+   Berlin: `min(60, 120) = 60`. `02:30 - 01:00 = 01:30`. ✓
+   US: `min(-300, -240) = -300`. `02:30 + 05:00 = 07:30`. ✓
+   
+   So for the gap case, I should use `min(offsets)`, not `max(offsets)`.
+   
+   Let me also check the overlap case with this approach.
+   
+   **Berlin overlap (02:30 on 2026-10-25)**:
+   - `guess = 02:30 UTC`
+   - `offsetAt(00:30 UTC) = 120` (CEST, before 01:00 UTC transition)
+   - `offsetAt(02:30 UTC) = 60` (CET, after 01:00 UTC transition)
+   - `offsetAt(04:30 UTC) = 60` (CET)
+   - Distinct offsets: {120, 60}
+   - Try off=120: `utc = 02:30 - 02:00 = 00:30 UTC`. `offsetAt(00:30 UTC) = 120 = off`. Valid!
+   - Try off=60: `utc = 02:30 - 01:00 = 01:30 UTC`. `offsetAt(01:30 UTC) = 60 = off`. Valid!
+   - Two valid candidates: [00:30, 01:30]. Return min = 00:30 UTC. ✓
+   
+   **US gap (02:30 on 2026-03-08)**:
+   - `guess = 02:30 UTC`
+   - `offsetAt(00:30 UTC) = -300` (EST, before 07:00 UTC transition)
+   - `offsetAt(02:30 UTC) = -300` (EST)
+   - `offsetAt(04:30 UTC) = -300` (EST)
+   - Distinct offsets: {-300}
+   - Try off=-300: `utc = 02:30 + 05:00 = 07:30 UTC`. `offsetAt(07:30 UTC) = -240 ≠ -300`. Not valid.
+   - No valid candidates. Gap.
+   - `min(offsets) = -300`. Return `02:30 - (-300)*60000 = 02:30 + 05:00 = 07:30 UTC`. ✓
+   
+   But wait, I only probed at ±1h. The transition is at 07:00 UTC, which is 4.5 hours after the guess. So my probes at ±1h all give -300. The transition isn't captured.
+   
+   The issue is that `guess` is far from the transition (4.5 hours). My probes need to be wider.
+   
+   Hmm, but actually, the issue is that for a gap, the "valid" check fails for all nearby offsets because the local time doesn't exist. And the gap case formula uses `min(offsets)`, which is the pre-transition offset. If all my probes are in the pre-transition region, `min(offsets)` is correct.
+   
+   But what if the probes are in the post-transition region? Then `min(offsets)` would be the post-transition offset, which is wrong.
+   
+   For US gap: All probes are in EST (pre-transition). `min = -300`. Correct.
+   
+   What about a case where the probes are in the post-transition region?
+   - Suppose the transition is at 03:00 UTC and the gap is from 03:00 to 04:00 local.
+   - `guess` (local 03:30 as UTC) = 03:30 UTC.
+   - Probes at 02:30, 03:30, 04:30 UTC.
+   - If transition is at 03:00 UTC: `offsetAt(02:30) = off_pre`, `offsetAt(03:30) = off_post`, `offsetAt(04:30) = off_post`.
+   - Distinct: {off_pre, off_post}.
+   - Try off_pre: `utc = 03:30 - off_pre`. If `off_pre = 0` (UTC+0 before transition to UTC+1): `utc = 03:30`. `offsetAt(03:30) = 60 ≠ 0`. Not valid.
+   - Try off_post: `utc = 03:30 - 60*60000 = 02:30 UTC`. `offsetAt(02:30 UTC) = 0 = off_pre ≠ 60`. Not valid.
+   - No valid. Gap. `min(0, 60) = 0`. Return `03:30 - 0 = 03:30 UTC`.
+   - But the correct answer: 03:30 doesn't exist (gap from 03:00 to 04:00). Shift to 04:30. 04:30 in UTC+1 = 03:30 UTC.
+   - `guess - off_pre = 03:30 - 0 = 03:30 UTC`. ✓
+   
+   OK so `guess - min(offsets) * 60000` works for this case too.
+   
+   But what if all probes are in the post-transition region?
+   - Transition at 02:00 UTC, gap from 02:00 to 03:00 local (e.g., UTC+0 → UTC+1).
+   - `guess = 02:30 UTC` (local 02:30 as UTC).
+   - Probes at 01:30, 02:30, 03:30.
+   - `offsetAt(01:30) = 0` (pre), `offsetAt(02:30) = 60` (post), `offsetAt(03:30) = 60` (post).
+   - Distinct: {0, 60}.
+   - Try 0: `utc = 02:30`. `offsetAt(02:30) = 60 ≠ 0`. Not valid.
+   - Try 60: `utc = 01:30`. `offsetAt(01:30) = 0 ≠ 60`. Not valid.
+   - No valid. Gap. `min(0, 60) = 0`. Return `02:30 - 0 = 02:30 UTC`.
+   - Correct: 02:30 doesn't exist. Shift to 03:30 in UTC+1 = 02:30 UTC. ✓
+   
+   What about all probes in the pre-transition region?
+   - Transition at 05:00 UTC, gap from 05:00 to 06:00 local.
+   - `guess = 05:30 UTC`.
+   - Probes at 04:30, 05:30, 06:30.
+   - `offsetAt(04:30) = 0` (pre), `offsetAt(05:30) = 60` (post), `offsetAt(06:30) = 60` (post).
+   - Same as above. Works.
+   
+   What if the transition is very far from the guess?
+   - This shouldn't happen for a gap, because the gap IS at the transition. The local time in the gap is right at the transition.
+   
+   Actually, for a gap, `guess` (which is the local time interpreted as UTC) could be far from the actual transition in UTC. For example, US EST (UTC-5), gap at 02:00-03:00 local. `guess = 02:30 UTC`. Transition at 07:00 UTC. That's 4.5 hours away.
+   
+   With probes at ±1h, I'd only see the pre-transition offset. But `min(offsets)` would still be the pre-transition offset, which is correct.
+   
+   What if the probes are all in the post-transition region?
+   - This would happen if the transition is more than 1h before `guess`.
+   - For a gap, the transition is the cause of the gap. The local time is in the gap, which is at the transition. `guess` is the local time as UTC. The transition in UTC is at `local_transition + off_pre`.
+   - For US: local transition at 02:00 EST. `guess = 02:30 UTC`. Transition at 02:00 + 5:00 = 07:00 UTC.
+   - `guess` (02:30) is 4.5h before the transition (07:00). Probes at ±1h are all before the transition. All give -300.
+   - `min = -300`. `guess - (-300)*60000 = 07:30 UTC`. ✓
+   
+   What about a gap where `guess` is after the transition?
+   - This would mean the local time is after the gap but the offset makes it seem like it's in the gap.
+   - Actually, for a gap, the local time IS in the gap. The UTC equivalent is near the transition.
+   - `guess = local_time_as_UTC`. The transition in UTC is at `local_transition + off_pre`.
+   - The gap in local time is `[local_transition, local_transition + gap_size]`.
+   - `guess` is in `[local_transition_as_UTC, local_transition_as_UTC + gap_size]`.
+   - But `local_transition_as_UTC` is NOT the same as the UTC of the transition.
+   - The UTC of the transition is `local_transition + off_pre` (before) or `local_transition + off_post` (after, but the transition instant is the same).
+   - Actually, the transition instant in UTC is `T` (some UTC time). Before `T`, offset is `off_pre`. After `T`, offset is `off_post`.
+   - The gap in local time is from `T + off_pre` to `T + off_post` (where `off_post > off_pre` for spring forward).
+   - A local time `L` in the gap: `T + off_pre < L < T + off_post`.
+   - `guess = L` (as a UTC number).
+   - The transition in UTC is at `T`. `guess - T = L - T`. Since `off_pre < L - T < off_post`, and `off_post - off_pre` is typically 1h, `guess` is within 1h of `T`.
+   - Wait, that's not right. `L - T` could be up to `off_post - off_pre` ≈ 1h. But `L` and `T` are in different "units" (L is a local time, T is a UTC time).
+   
+   Let me use concrete numbers. US EST→EDT at 02:00 local:
+   - `T = 07:00 UTC` (02:00 EST = 02:00 - (-5:00) = 07:00 UTC).
+   - Gap in local time: [02:00, 03:00].
+   - `L = 02:30`. `guess = 02:30 UTC`.
+   - `guess - T = 02:30 - 07:00 = -4.5h`.
+   - So `guess` is 4.5h BEFORE the transition in UTC!
+   
+   This means probes at ±1h from `guess` won't reach the transition. But as we saw, it still works because `min(offsets)` gives the pre-transition offset.
+   
+   But what if the probes are all in the post-transition region? That would require `guess` to be after the transition. For a gap, `guess = L` (local time as UTC number). The transition is at `T` in UTC. `guess - T = L - T`. For the gap, `L` is between `T + off_pre` and `T + off_post` in local time. But `L` as a UTC number is just the number `L`, while `T` is the UTC of the transition.
+   
+   For US: `L = 02:30`, `T = 07:00`. `L < T`. So `guess` is before `T`.
+   For Berlin: `L = 02:30`, transition at 01:00 UTC. `L > T`. So `guess` is after `T`.
+   
+   So for Berlin, probes at ±1h from 02:30 UTC would include 01:30 UTC, which is after the 01:00 UTC transition. All probes might be in the post-transition region.
+   - `offsetAt(01:30) = 120` (CEST), `offsetAt(02:30) = 120`, `offsetAt(03:30) = 120`.
+   - Distinct: {120}.
+   - Try 120: `utc = 02:30 - 02:00 = 00:30 UTC`. `offsetAt(00:30) = 60 ≠ 120`. Not valid.
+   - No valid. Gap. `min(120) = 120`. Return `02:30 - 02:00 = 00:30 UTC`.
+   - But expected is 01:30 UTC!
+   
+   ✗! The problem is that when all probes are in the post-transition region, `min(offsets)` is the post-transition offset, not the pre-transition offset.
+   
+   I need to also probe further back. Let me use a wider probe range, like ±3h or ±4h.
+   
+   Actually, the maximum offset difference is about 14 hours (e.g., UTC-12 to UTC+14). But for a single transition, the offset change is at most 2 hours (some timezones have 1h or 30min changes). The gap/overlap duration is at most 2 hours.
+   
+   But `guess` can be far from the transition in UTC (as we saw, 4.5h for US). So I need probes that span at least the maximum distance from `guess` to the transition.
+   
+   Actually, the distance from `guess` to the transition in UTC is `|L - T|`. For a timezone with offset `off_pre`, `T = L_transition - off_pre` (where `L_transition` is the local time of the transition). `guess = L` (local time in the gap, as a UTC number).
+   
+   `|guess - T| = |L - (L_transition - off_pre)| = |L - L_transition + off_pre|`.
+   
+   Since `L` is in the gap: `L_transition < L < L_transition + gap_size`. So `L - L_transition` is between 0 and `gap_size` (≤ 2h).
+   
+   `|guess - T| = |L - L_transition + off_pre| ≤ gap_size + |off_pre|`.
+   
+   For US EST: `|off_pre| = 5h`, `gap_size = 1h`. So `|guess - T| ≤ 6h`.
+   For UTC-12: `|off_pre| = 12h`, `gap_size = 1h`. So `|guess - T| ≤ 13h`.
+   
+   So I need probes that span at least ~14 hours. That's a lot.
+   
+   **Alternative**: Instead of probing around `guess`, probe around the transition. But I don't know where the transition is.
+   
+   **Another alternative**: Use a different formula that doesn't depend on finding the transition.
+   
+   For a gap, the answer is `guess - off_pre * 60000` where `off_pre` is the offset before the transition. The "before the transition" offset is the one at a time before the transition. Since the transition happens at some point during the day, I can use the offset at local midnight (or some time before the gap).
+   
+   How to get the "pre-transition" offset? I can use the offset at `guess - 24h` (one day earlier). For a single transition, the offset one day earlier is the pre-transition offset (assuming the transition is the only one that day).
+   
+   ```
+   off_pre = offsetAt(guess - 86400000)  // one day before
+   off_post = offsetAt(guess + 86400000) // one day after
+   ```
+   
+   For a gap: `off_post > off_pre`. The answer is `guess - off_pre * 60000`.
+   For an overlap: `off_post < off_pre`. The answer is `guess - off_pre * 60000` (earlier occurrence uses the pre-transition, larger offset).
+   
+   Wait, for both gap and overlap, the answer is `guess - off_pre * 60000`?
+   
+   - Berlin gap: `off_pre = 60` (CET, one day before). `02:30 - 01:00 = 01:30 UTC`. ✓
+   - US gap: `off_pre = -300` (EST, one day before). `02:30 + 05:00 = 07:30 UTC`. ✓
+   - Berlin overlap: `off_pre = 120` (CEST, one day before). `02:30 - 02:00 = 00:30 UTC`. ✓
+   - US overlap: `off_pre = -240` (EDT, one day before). `01:30 + 04:00 = 05:30 UTC`. ✓ (earlier of 05:30 and 06:30)
+   
+   This works for all cases! And for the normal case (no transition):
+   - `off_pre = off_post = off_normal`. `guess - off_normal * 60000`. ✓
+   
+   But wait, what if there are two transitions on the same day? That's extremely rare but possible (e.g., some timezones have had multiple transitions in a day). For the purpose of this problem, I'll assume at most one transition per day.
+   
+   Also, what if the "one day before" crosses a different transition? For example, if the start date is right after a transition. But since we're computing offsets for a specific date, and transitions are at most a few hours, using ±1 day should be safe.
+   
+   Actually, I realize there's a subtlety. The "one day before" might not be in the "pre-transition" zone if the transition happened more than 24h ago. But that's fine because if there's no transition on this day, the offset is the same.
+   
+   The real question is: is there always at most one transition on the day of the desired local time? For most timezones, yes. But some historical timezones have had multiple transitions in a short period. For the purpose of this problem (which seems to be about modern timezones), I'll assume one transition per day.
+   
+   So the algorithm is:
+   ```
+   function toUtc(y, mo, d):
+     guess = Date.UTC(y, mo, d, uhr, min)
+     off_pre = offsetAt(guess - 86400000)
+     off_post = offsetAt(guess + 86400000)
+     
+     if off_pre === off_post:
+       // No transition on this day (or both probes are on the same side)
+       // But this could be wrong if the transition is between the probes
+       // Actually, if off_pre === off_post, there's no transition between them
+       // (or two transitions that cancel out, which is very unlikely)
+       return guess - off_pre * 60000
+     else if off_post > off_pre:
+       // Spring forward (gap)
+       // The local time might not exist
+       // Check if it's in the gap
+       // The gap is from (transition + off_pre) to (transition + off_post) in local time
+       // The local time is "uhr:min". The gap size is off_post - off_pre.
+       // We need to check if the local time is in the gap.
+       // Actually, for the purpose of this problem, if off_pre !== off_post,
+       // and the local time is in the gap, we shift it.
+       // But how do I know if it's in the gap?
+       ...
+   ```
+   
+   Hmm, this approach has a problem: if `off_pre !== off_post`, it doesn't necessarily mean the local time is in the gap. The local time might be outside the gap (before or after it).
+   
+   For example, Berlin 2026-03-29, 01:00 local (before the gap of 02:00-03:00):
+   - `off_pre = offsetAt(2026-03-28T01:00 UTC) = 60` (CET)
+   - `off_post = offsetAt(2026-03-30T01:00 UTC) = 120` (CEST)
+   - `off_post > off_pre`: spring forward.
+   - But 01:00 local is NOT in the gap. It's a normal time.
+   - `guess = 01:00 UTC`. `guess - off_pre * 60000 = 01:00 - 01:00 = 00:00 UTC`.
+   - 00:00 UTC + 60 min = 01:00 CET. ✓
+   
+   And for 04:00 local (after the gap):
+   - `off_pre = 60`, `off_post = 120`.
+   - `guess = 04:00 UTC`. `guess - off_pre * 60000 = 04:00 - 01:00 = 03:00 UTC`.
+   - 03:00 UTC + 120 min = 05:00 CEST. But we wanted 04:00 local!
+   
+   ✗! The formula `guess - off_pre * 60000` is wrong for times after the gap.
+   
+   So I can't just blindly use `off_pre`. I need to determine which side of the transition the local time is on.
+   
+   OK, let me go back to the multi-probe approach but with a wider range.
+   
+   **Revised approach**: Probe at multiple points to find all distinct offsets, then try each one.
+   
+   ```
+   function toUtc(y, mo, d):
+     guess = Date.UTC(y, mo, d, uhr, min)
+     
+     // Probe at several points to find all offsets near this time
+     // Use a wide range to capture transitions even for far-off timezones
+     probes = [guess - 14*3600000, guess - 13*3600000, ..., guess, ..., guess + 14*3600000]
+     // Or just a few strategic probes
+     
+     offsets = new Set()
+     for p of probes:
+       offsets.add(offsetAt(p))
+     
+     // Try each offset
+     valid = []
+     for off of offsets:
+       utc = guess - off * 60000
+       actual = offsetAt(utc)
+       if actual === off:
+         valid.push(utc)
+     
+     if valid.length > 0:
+       return min(valid)  // earliest for overlaps
+     
+     // Gap: no valid UTC. Shift forward.
+     // Use the post-transition offset (the larger one for spring forward)
+     // Actually, the shifted time is in the post-transition zone.
+     // The shifted local time = desired + gap_size = desired + (off_post - off_pre)
+     // UTC of shifted = shifted_local - off_post = desired + off_post - off_pre - off_post = desired - off_pre
+     // So UTC = guess - off_pre * 60000 where off_pre = min(offsets)
+     return guess - min(offsets) * 60000
+   ```
+   
+   But probing at ±14h is 29 probes. That's a lot of `Intl.DateTimeFormat` calls, which are slow.
+   
+   Let me think of a more efficient approach.
+   
+   **Key insight**: For a given local date, the relevant transition (if any) happens on that date or the adjacent dates. The offset at midnight (UTC) of that date is likely the "pre-transition" offset, and the offset at noon (UTC) is likely the "post-transition" offset.
+   
+   Actually, a better approach: Use just 3 probes: `guess - 12h`, `guess`, `guess + 12h`. This covers a 24h window, which should capture any transition.
+   
+   But for the gap case with `off_pre = min(offsets)`, I need to make sure I capture `off_pre`. If the transition is 12h away, `guess - 12h` should be in the pre-transition zone.
+   
+   For US EST (offset -300): `guess = 02:30 UTC`. Transition at 07:00 UTC. `guess - 12h = 14:30 UTC (previous day)`. `offsetAt(14:30 UTC) = -300` (EST). ✓
+   
+   For Berlin CET (offset 60): `guess = 02:30 UTC`. Transition at 01:00 UTC. `guess - 12h = 14:30 UTC (previous day)`. `offsetAt(14:30 UTC) = 60` (CET). ✓
+   
+   This should work for all practical timezones (offsets up to ±14h).
+   
+   But 3 probes × 1 `Intl.DateTimeFormat` call each = 3 calls. Plus the verification calls. That's maybe 6-9 calls total. Acceptable.
+   
+   Actually, I can be smarter. Let me just use 2 probes: `guess` and `guess - 86400000` (one day before). Or even better:
+   
+   For the "pre-transition" offset, use `offsetAt(guess - 86400000)` (one day before the guess).
+   For the "post-transition" offset, use `offsetAt(guess + 86400000)` (one day after).
+   
+   Then:
+   - If `off_pre === off_post`: No transition. Return `guess - off_pre * 60000`.
+   - If `off_pre !== off_post`: There's a transition.
+     - Try both offsets: `utc1 = guess - off_pre * 60000`, `utc2 = guess - off_post * 60000`.
+     - Verify each: `offsetAt(utc1) === off_pre`? `offsetAt(utc2) === off_post`?
+     - If both valid: overlap. Return min(utc1, utc2).
+     - If only utc1 valid: Return utc1.
+     - If only utc2 valid: Return utc2.
+     - If neither valid: gap. Return `guess - off_pre * 60000` (shift forward).
+   
+   Wait, for the gap case, I showed that `guess - off_pre * 60000` gives the correct answer. And `off_pre = min(off_pre, off_post)` for spring forward. But for the "neither valid" case, I should use the formula that gives the shifted time.
+   
+   Let me verify:
+   
+   **Berlin gap 02:30**:
+   - `off_pre = offsetAt(03:30 UTC, prev day) = 60` (CET)
+   - `off_post = offsetAt(03:30 UTC, next day) = 120` (CEST)
+   - `utc1 = 02:30 - 01:00 = 01:30 UTC`. `offsetAt(01:30) = 120 ≠ 60`. Not valid.
+   - `utc2 = 02:30 - 02:00 = 00:30 UTC`. `offsetAt(00:30) = 60 ≠ 120`. Not valid.
+   - Neither valid. Gap. Return `guess - off_pre * 60000 = 02:30 - 01:00 = 01:30 UTC`. ✓
+   
+   **US gap 02:30**:
+   - `off_pre = offsetAt(01:30 UTC, prev day) = -300` (EST)
+   - `off_post = offsetAt(03:30 UTC, next day) = -240` (EDT)
+   
+   Wait, I should probe at `guess - 86400000` and `guess + 86400000`, not at `01:30` and `03:30`.
+   - `guess = 02:30 UTC`.
+   - `guess - 86400000 = 2026-03-07T02:30:00.000Z`. `offsetAt = -300` (EST). `off_pre = -300`.
+   - `guess + 86400000 = 2026-03-09T02:30:00.000Z`. `offsetAt = -240` (EDT). `off_post = -240`.
+   - `utc1 = 02:30 - (-5:00) = 07:30 UTC`. `offsetAt(07:30) = -240 ≠ -300`. Not valid.
+   - `utc2 = 02:30 - (-4:00) = 06:30 UTC`. `offsetAt(06:30) = -240 = off_post`. Valid!
+   - Only utc2 valid. Return 06:30 UTC.
+   - But expected is 07:30 UTC!
+   
+   ✗! `utc2 = 06:30 UTC` gives local time `06:30 + (-4:00) = 02:30 EDT`. But 02:30 doesn't exist (it's in the gap). The fact that `offsetAt(06:30 UTC) = -240` means 06:30 UTC is in EDT, and the local time is 02:30. But 02:30 is in the gap!
+   
+   The issue is that `offsetAt(06:30 UTC)` returns -240 (EDT), and `06:30 + (-240 min) = 02:30`, which matches the desired local time. But 02:30 is in the gap! The "shifted" time should be 03:30, not 02:30.
+   
+   So the verification `offsetAt(utc) === off` is not sufficient. I also need to check that the local time is NOT in a gap.
+   
+   How to check? I can verify by converting back: `utc + offsetAt(utc) * 60000` should give a local time that's NOT in a gap.
+   
+   Actually, the issue is more subtle. At 06:30 UTC, the local time is 02:30 EDT. But 02:30 is in the gap (02:00-03:00 doesn't exist). The local time "02:30" is displayed but it's actually the "phantom" time that doesn't exist.
+   
+   Hmm, but `Intl.DateTimeFormat` will give 02:30 as the local time at 06:30 UTC in EDT. It doesn't know that 02:30 was "supposed to" not exist. The gap is a property of the local time, not the UTC time.
+   
+   So the verification `offsetAt(utc) === off` only checks that the offset is consistent, not that the local time exists.
+   
+   To check if the local time exists, I need to verify that there's no gap around it. One way: check that the local time is not between the pre-transition and post-transition times.
+   
+   Actually, let me think about this differently. For a gap, the "correct" behavior is to shift the time forward. The shifted time is `local + gap_size`, which in the post-transition zone is at UTC = `local + gap_size - off_post = local + (off_post - off_pre) - off_post = local - off_pre`.
+   
+   So for a gap, the answer is always `guess - off_pre * 60000` (= `utc1`).
+   
+   The problem is distinguishing "gap" from "overlap" and "normal". Let me use a different verification:
+   
+   For each candidate UTC, convert it back to local time and check if it matches the desired time AND is not in a gap.
+   
+   To check if a local time is in a gap: compute the local time at `utc + 1h` and `utc - 1h`. If the local time jumps forward (skips), it's in a gap.
+   
+   This is getting very complicated. Let me try a completely different approach.
+   
+   **Approach: Use the "two-offset" method with proper gap/overlap detection.**
+   
+   ```
+   function toUtc(y, mo, d):
+     guess = Date.UTC(y, mo, d, uhr, min)
+     
+     // Get offsets at two points: before and after the "day"
+     // Use a point that's definitely before any transition on this day
+     // and a point that's definitely after
+     t_before = Date.UTC(y, mo, d - 1, 12, 0)  // noon UTC previous day
+     t_after = Date.UTC(y, mo, d, 12, 0)        // noon UTC same day
+     // Actually, these might not be "before" or "after" for all timezones
+     
+     // Better: use the guess itself and iterate
+     off1 = offsetAt(guess)
+     utc1 = guess - off1 * 60000
+     off2 = offsetAt(utc1)
+     
+     if off1 === off2:
+       // Stable. But check for hidden overlap.
+       // Probe one hour before utc1
+       off_early = offsetAt(utc1 - 3600000)
+       if off_early > off2:
+         // Hidden overlap: earlier occurrence uses off_early
+         return guess - off_early * 60000
+       // Also check one hour after (for completeness)
+       // Actually, if off_early <= off2, there's no earlier occurrence
+       return utc1
+     else:
+       // off1 !== off2: transition detected
+       // Try both candidates
+       // Candidate A: using off1 (the offset at guess)
+       // Candidate B: using off2 (the offset at utc1)
+       // Determine which is correct
+       
+       if off1 > off2:
+         // This could be:
+         // (a) Fall back: guess is in pre-transition (larger offset), utc1 is in post-transition
+         //     → overlap, take the earlier one (using off1, the larger offset)
+         //     → return utc1 (= guess - off1 * 60000)
+         // (b) Spring forward: guess is in post-transition (larger offset), utc1 is in pre-transition
+         //     → gap, shift forward
+         //     → return guess - off2 * 60000 (using the smaller, pre-transition offset)
+         // How to distinguish?
+         // Check: is the local time at utc1 the desired time?
+         local_at_utc1 = utc1 + off2 * 60000  // = guess - off1*60000 + off2*60000 = guess - (off1-off2)*60000
+         // This is NOT guess (since off1 ≠ off2). So utc1 doesn't represent the desired local time.
+         
+         // Check: is the local time at guess (using off1) the desired time?
+         // guess is the UTC representation. The local time at guess (using off1) is guess + off1*60000.
+         // But we want the local time to be "uhr:min on date d".
+         // guess + off1*60000 = Date.UTC(y,mo,d,uhr,min) + off1*60000
+         // This is NOT the desired local time (which is just uhr:min).
+         
+         // I think the key question is: does the local time "exist"?
+         // For a gap, it doesn't. For an overlap, it does (twice).
+         
+         // To check existence: compute the "resolved" local time for each candidate
+         // and see if it matches.
+         
+         // For candidate utc1 (using off1):
+         // The local time at utc1 is: utc1 + offsetAt(utc1) * 60000 = utc1 + off2 * 60000
+         // = guess - off1*60000 + off2*60000
+         // = guess - (off1 - off2) * 60000
+         // For this to be "in the gap", it should be between the gap boundaries.
+         
+         // Actually, I think the simplest way is:
+         // For a gap (spring forward, off2 < off1 when guess is in post-transition):
+         //   The local time at utc1 is "before" the gap. It doesn't match.
+         //   The correct answer is guess - off2 * 60000 (shifted forward).
+         // For an overlap (fall back, off1 > off2 when guess is in pre-transition):
+         //   The local time at utc1 matches (it's in the post-transition zone, where the local time
+         //   "repeats"). The correct answer is utc1 (the earlier occurrence).
+         
+         // Distinguish by checking if the local time at the "other candidate" matches:
+         utc2 = guess - off2 * 60000
+         off3 = offsetAt(utc2)
+         if off3 === off2:
+           // utc2 is valid (the offset at utc2 matches off2)
+           // This means utc2 is in the post-transition zone
+           // And utc1 is in the pre-transition zone
+           // So it's a fall back (overlap)
+           // Return the earlier one
+           return min(utc1, utc2)
+         else:
+           // utc2 is not valid
+           // This is a gap (spring forward)
+           // Return the shifted time
+           return utc2  // = guess - off2 * 60000, which is the shifted time
+       else:
+         // off1 < off2: spring forward, guess is in pre-transition
+         // Similar logic
+         utc2 = guess - off2 * 60000
+         off3 = offsetAt(utc2)
+         if off3 === off2:
+           // utc2 is valid, it's in the post-transition zone
+           // But off1 < off2 means guess is in pre-transition
+           // This is a gap
+           return utc2
+         else:
+           // Shouldn't happen for spring forward
+           return utc1
+   ```
+   
+   This is getting very convoluted. Let me try to simplify.
+   
+   **Clean approach**: For each distinct offset near the time, compute the candidate UTC, verify it, and collect all valid ones. Then pick the earliest (for overlaps) or the shifted one (for gaps).
+   
+   The "verification" of a candidate UTC `c` with offset `off` is:
+   - `offsetAt(c) === off` (the offset is consistent)
+   - AND the local time at `c` is not in a gap.
+   
+   To check if the local time is in a gap: I can check that `offsetAt(c + 60000) === off` or `offsetAt(c - 60000) === off` (the offset doesn't change within 1h around `c`). But this is not quite right either, because the transition could be exactly at `c`.
+   
+   Actually, for the purpose of this problem, I think the key insight is:
+   
+   - For a **gap**: No UTC time maps to the desired local time. The "shifted" time is `guess - off_pre * 60000` where `off_pre` is the pre-transition offset.
+   - For an **overlap**: Two UTC times map to the desired local time. Take the earlier one, which uses the pre-transition (larger) offset: `guess - off_pre * 60000`.
+   - For **normal**: One UTC time maps to the desired local time: `guess - off * 60000`.
+   
+   In all cases, the answer is `guess - off_pre * 60000` where `off_pre` is the offset BEFORE any transition on this day. For a normal day, `off_pre` is the only offset.
+   
+   The question is: how to find `off_pre`?
+   
+   `off_pre` is the offset at a time before the transition. If I probe at `guess - 12h` (or `guess - 24h`), I should get `off_pre` for any practical timezone.
+   
+   But as I showed earlier, for a time AFTER the gap (like 04:00 on the spring-forward day), using `off_pre` gives the wrong answer.
+   
+   So I need to determine which side of the transition the desired time is on.
+   
+   **Revised clean approach**:
+   
+   1. Get `off_at_guess = offsetAt(guess)`.
+   2. Get `off_before = offsetAt(guess - 86400000)` (one day before).
+   3. Get `off_after = offsetAt(guess + 86400000)` (one day after).
+   
+   4. If `off_before === off_at_guess === off_after`: Normal case. Return `guess - off_at_guess * 60000`.
+   
+   5. If there's a transition (offsets differ):
+      a. Try `utc_a = guess - off_before * 60000` and `utc_b = guess - off_after * 60000`.
+      b. Also try `utc_c = guess - off_at_guess * 60000`.
+      c. For each, verify: `offsetAt(utc) === the_offset_used`.
+      d. Collect valid ones.
+      e. If no valid ones: gap. Return `guess - min(off_before, off_after) * 60000` (shift forward).
+      f. If valid ones: return the minimum (earliest).
+   
+   Let me verify:
+   
+   **Berlin gap 02:30 on 2026-03-29**:
+   - `guess = 02:30 UTC`
+   - `off_before = offsetAt(03:30 UTC, Mar 28) = 60` (CET)
+   - `off_at = offsetAt(02:30 UTC, Mar 29) = 120` (CEST)
+   - `off_after = offsetAt(03:30 UTC, Mar 30) = 120` (CEST)
+   - Not all equal.
+   - `utc_a = 02:30 - 01:00 = 01:30 UTC`. `offsetAt(01:30) = 120 ≠ 60`. Not valid.
+   - `utc_b = 02:30 - 02:00 = 00:30 UTC`. `offsetAt(00:30) = 60 ≠ 120`. Not valid.
+   - `utc_c = 02:30 - 02:00 = 00:30 UTC`. Same as utc_b. Not valid.
+   - No valid. Gap. `min(60, 120) = 60`. Return `02:30 - 01:00 = 01:30 UTC`. ✓
+   
+   **US gap 02:30 on 2026-03-08**:
+   - `guess = 02:30 UTC`
+   - `off_before = offsetAt(01:30 UTC, Mar 7) = -300` (EST)
+   - `off_at = offsetAt(02:30 UTC, Mar 8) = -300` (EST, before 07:00 UTC transition)
+   - `off_after = offsetAt(03:30 UTC, Mar 9) = -240` (EDT)
+   - Not all equal.
+   - `utc_a = 02:30 - (-5:00) = 07:30 UTC`. `offsetAt(07:30) = -240 ≠ -300`. Not valid.
+   - `utc_b = 02:30 - (-4:00) = 06:30 UTC`. `offsetAt(06:30) = -240 ≠ -300`. Not valid.
+   - `utc_c = 02:30 - (-5:00) = 07:30 UTC`. Same as utc_a. Not valid.
+   - No valid. Gap. `min(-300, -240) = -300`. Return `02:30 - (-300)*60000 = 02:30 + 05:00 = 07:30 UTC`. ✓
+   
+   **Berlin overlap 02:30 on 2026-10-25**:
+   - `guess = 02:30 UTC`
+   - `off_before = offsetAt(01:30 UTC, Oct 24) = 120` (CEST)
+   - `off_at = offsetAt(02:30 UTC, Oct 25) = 60` (CET, after 01:00 UTC transition)
+   - `off_after = offsetAt(03:30 UTC, Oct 26) = 60` (CET)
+   - Not all equal.
+   - `utc_a = 02:30 - 02:00 = 00:30 UTC`. `offsetAt(00:30) = 120 = off_before`. Valid!
+   - `utc_b = 02:30 - 01:00 = 01:30 UTC`. `offsetAt(01:30) = 60 = off_after`. Valid!
+   - `utc_c = 01:30 UTC`. Same as utc_b.
+   - Valid: [00:30, 01:30]. Return min = 00:30 UTC. ✓
+   
+   **Berlin normal 04:00 on 2026-03-29 (after gap)**:
+   - `guess = 04:00 UTC`
+   - `off_before = offsetAt(05:00 UTC, Mar 28) = 60` (CET)
+   - `off_at = offsetAt(04:00 UTC, Mar 29) = 120` (CEST)
+   - `off_after = offsetAt(05:00 UTC, Mar 30) = 120` (CEST)
+   - Not all equal.
+   - `utc_a = 04:00 - 01:00 = 03:00 UTC`. `offsetAt(03:00) = 120 ≠ 60`. Not valid.
+   - `utc_b = 04:00 - 02:00 = 02:00 UTC`. `offsetAt(02:00) = 120 ≠ 120`... wait, 02:00 UTC is after 01:00 UTC transition, so offset is 120. `offsetAt(02:00) = 120 = off_after`. Valid!
+   - `utc_c = 04:00 - 02:00 = 02:00 UTC`. Same.
+   - Valid: [02:00 UTC]. Return 02:00 UTC.
+   - Check: 02:00 UTC + 120 min = 04:00 CEST. ✓
+   
+   **Berlin normal 01:00 on 2026-03-29 (before gap)**:
+   - `guess = 01:00 UTC`
+   - `off_before = offsetAt(02:00 UTC, Mar 28) = 60` (CET)
+   - `off_at = offsetAt(01:00 UTC, Mar 29) = 60` (CET, before 01:00 UTC transition)
+   - `off_after = offsetAt(02:00 UTC, Mar 30) = 120` (CEST)
+   - Not all equal.
+   - `utc_a = 01:00 - 01:00 = 00:00 UTC`. `offsetAt(00:00) = 60 = off_before`. Valid!
+   - `utc_b = 01:00 - 02:00 = 23:00 UTC (Mar 28)`. `offsetAt(23:00 Mar 28) = 60 ≠ 120`. Not valid.
+   - Valid: [00:00 UTC]. Return 00:00 UTC.
+   - Check: 00:00 UTC + 60 min = 01:00 CET. ✓
+   
+   This seems to work! Let me also check the US overlap case.
+   
+   **US overlap 01:30 on 2026-11-01** (EDT → EST at 02:00 local = 06:00 UTC):
+   - `guess = 01:30 UTC`
+   - `off_before = offsetAt(00:30 UTC, Oct 31) = -240` (EDT)
+   - `off_at = offsetAt(01:30 UTC, Nov 1) = -240` (EDT, before 06:00 UTC transition)
+   - `off_after = offsetAt(02:30 UTC, Nov 2) = -300` (EST)
+   - Not all equal.
+   - `utc_a = 01:30 - (-4:00) = 05:30 UTC`. `offsetAt(05:30) = -240 = off_before`. Valid!
+   - `utc_b = 01:30 - (-5:00) = 06:30 UTC`. `offsetAt(06:30) = -300 = off_after`. Valid!
+   - Valid: [05:30, 06:30]. Return min = 05:30 UTC.
+   - Check: 05:30 UTC + (-240 min) = 01:30 EDT. ✓ (earlier occurrence)
+   
+   Now, there's a potential issue: the `off_before` and `off_after` probes might not capture the right offsets if the transition is more than 24h away. But for a single transition per day, the transition happens on the same day (in local time), so the UTC time of the transition is within ~24h of `guess`. The probes at ±24h should capture it.
+   
+   Actually, there's a subtle issue. `off_before` is `offsetAt(guess - 86400000)`. If the transition happens at, say, 03:00 UTC and `guess` is 04:00 UTC, then `guess - 24h = 04:00 UTC (previous day)`, which is before the transition. So `off_before` is the pre-transition offset. Good.
+   
+   But if `guess` is 02:00 UTC and the transition is at 03:00 UTC, then `guess - 24h = 02:00 UTC (previous day)`, which is also before the transition. `off_before` is still the pre-transition offset. Good.
+   
+   What if the transition is at 23:00 UTC and `guess` is 01:00 UTC? `guess - 24h = 01:00 UTC (previous day)`. If the previous day also has a transition... unlikely for modern timezones.
+   
+   I think for practical purposes, this approach works. Let me also handle the edge case where `off_before === off_at === off_after` but there's actually a transition (unlikely but possible if the transition and its "shadow" cancel out).
+   
+   Actually, for the normal case where `off_before === off_at === off_after`, I just return `guess - off_at * 60000`. This is correct.
+   
+   Let me also think about the "probe" issue. Instead of probing at `guess ± 86400000`, I can probe at `guess ± 3600000` (±1h) and also at `guess ± 7200000` (±2h). For a transition that changes the offset by 1h, the probes at ±1h should capture both sides.
+   
+   But for the "hidden overlap" case (Berlin overlap), `guess` is in the post-transition zone. The pre-transition zone is at most 2h away (the overlap duration). So probing at `guess - 2h` should reach the pre-transition zone.
+   
+   Actually, the maximum overlap/gap duration is 2h (for some timezones). So probing at ±3h should be sufficient.
+   
+   Let me simplify: probe at `guess - 3h`, `guess`, `guess + 3h`. Collect distinct offsets. Try each.
+   
+   ```
+   function toUtc(y, mo, d):
+     guess = Date.UTC(y, mo, d, uhr, min)
+     
+     const offsets = new Set<number>()
+     offsets.add(offsetAt(guess - 3 * 3600000))
+     offsets.add(offsetAt(guess))
+     offsets.add(offsetAt(guess + 3 * 3600000))
+     
+     const valid: number[] = []
+     for (const off of offsets) {
+       const utc = guess - off * 60000
+       if (offsetAt(utc) === off) {
+         valid.push(utc)
+       }
+     }
+     
+     if (valid.length > 0) {
+       return Math.min(...valid)
+     }
+     
+     // Gap: no valid UTC. Shift forward.
+     // The shifted time uses the pre-transition (smaller) offset
+     const off_min = Math.min(...offsets)
+     return guess - off_min * 60000
+   ```
+   
+   Let me verify all cases:
+   
+   **Berlin gap 02:30 on 2026-03-29**:
+   - `guess = 02:30 UTC`
+   - `offsetAt(23:30 UTC, Mar 28) = 60` (CET)
+   - `offsetAt(02:30 UTC, Mar 29) = 120` (CEST)
+   - `offsetAt(05:30 UTC, Mar 29) = 120` (CEST)
+   - Distinct: {60, 120}
+   - off=60: `utc = 01:30 UTC`. `offsetAt(01:30) = 120 ≠ 60`. Not valid.
+   - off=120: `utc = 00:30 UTC`. `offsetAt(00:30) = 60 ≠ 120`. Not valid.
+   - No valid. Gap. `min(60, 120) = 60`. Return `02:30 - 01:00 = 01:30 UTC`. ✓
+   
+   **US gap 02:30 on 2026-03-08**:
+   - `guess = 02:30 UTC`
+   - `offsetAt(23:30 UTC, Mar 07) = -300` (EST)
+   - `offsetAt(02:30 UTC, Mar 08) = -300` (EST)
+   - `offsetAt(05:30 UTC, Mar 08) = -300` (EST, before 07:00 UTC transition)
+   - Distinct: {-300}
+   - off=-300: `utc = 07:30 UTC`. `offsetAt(07:30) = -240 ≠ -300`. Not valid.
+   - No valid. Gap. `min(-300) = -300`. Return `02:30 + 05:00 = 07:30 UTC`. ✓
+   
+   But wait, the probes at ±3h don't reach the transition (at 07:00 UTC, which is 4.5h away). So the offset at `guess + 3h = 05:30 UTC` is still -300. The distinct offsets set only has {-300}. And `offsetAt(07:30 UTC) = -240 ≠ -300`, so it's not valid.
+   
+   The gap case formula gives `guess - min(offsets) * 60000 = 02:30 - (-300)*60000 = 07:30 UTC`. ✓
+   
+   But what if the probes captured a different set of offsets? For example, if the transition were closer:
+   
+   **Hypothetical: transition at 04:00 UTC, offset changes from 0 to 60. Local gap 04:00-05:00.**
+   - `guess = 04:30 UTC` (local 04:30 as UTC)
+   - `offsetAt(01:30 UTC) = 0`
+   - `offsetAt(04:30 UTC) = 60`
+   - `offsetAt(07:30 UTC) = 60`
+   - Distinct: {0, 60}
+   - off=0: `utc = 04:30 UTC`. `offsetAt(04:30) = 60 ≠ 0`. Not valid.
+   - off=60: `utc = 03:30 UTC`. `offsetAt(03:30) = 0 ≠ 60`. Not valid.
+   - No valid. Gap. `min(0, 60) = 0`. Return `04:30 - 0 = 04:30 UTC`.
+   - Check: 04:30 UTC in the new zone (offset 60) = 05:30 local. The gap was 04:00-05:00, so 04:30 shifts to 05:30. ✓
+   
+   **Berlin overlap 02:30 on 2026-10-25**:
+   - `guess = 02:30 UTC`
+   - `offsetAt(23:30 UTC, Oct 24) = 120` (CEST)
+   - `offsetAt(02:30 UTC, Oct 25) = 60` (CET)
+   - `offsetAt(05:30 UTC, Oct 25) = 60` (CET)
+   - Distinct: {120, 60}
+   - off=120: `utc = 00:30 UTC`. `offsetAt(00:30) = 120`. Valid!
+   - off=60: `utc = 01:30 UTC`. `offsetAt(01:30) = 60`. Valid!
+   - Valid: [00:30, 01:30]. Return min = 00:30 UTC. ✓
+   
+   **US overlap 01:30 on 2026-11-01**:
+   - `guess = 01:30 UTC`
+   - `offsetAt(22:30 UTC, Oct 31) = -240` (EDT)
+   - `offsetAt(01:30 UTC, Nov 1) = -240` (EDT)
+   - `offsetAt(04:30 UTC, Nov 1) = -240` (EDT, before 06:00 UTC transition)
+   - Distinct: {-240}
+   - off=-240: `utc = 05:30 UTC`. `offsetAt(05:30) = -240`. Valid!
+   - Valid: [05:30]. Return 05:30 UTC.
+   - But the earlier occurrence should be 05:30 UTC (01:30 EDT) and the later is 06:30 UTC (01:30 EST).
+   - Since we only found one valid, we return it. But is 05:30 the earlier one? Yes! ✓
+   
+   Wait, but what about the later occurrence? It's not in the valid set because we didn't probe the EST offset. The EST offset is -300, which is at `guess + 4.5h`. Our probe at `guess + 3h = 04:30 UTC` is still in EDT.
+   
+   For the overlap, we want the earlier one. 05:30 UTC is the earlier one. So even though we don't find the later one, we still return the correct answer. ✓
+   
+   But what if the earlier one isn't found? For example, if the probes don't capture the pre-transition offset.
+   
+   **US overlap 01:30 on 2026-11-01, but probes miss the EDT offset**:
+   - This can't happen because `guess = 01:30 UTC` is in EDT (before 06:00 UTC transition). So `offsetAt(guess) = -240` (EDT). The EDT offset is captured.
+   - `utc = 01:30 - (-4:00) = 05:30 UTC`. `offsetAt(05:30) = -240`. Valid. ✓
+   
+   What about a case where `guess` is in the post-transition zone for an overlap?
+   - US overlap 01:30: The two occurrences are at 05:30 UTC (EDT) and 06:30 UTC (EST). `guess = 01:30 UTC` is in EDT.
+   - For Berlin overlap 02:30: The two occurrences are at 00:30 UTC (CEST) and 01:30 UTC (CET). `guess = 02:30 UTC` is in CET (post-transition).
+   - `offsetAt(guess) = 60` (CET). `utc = 02:30 - 01:00 = 01:30 UTC`. `offsetAt(01:30) = 60`. Valid.
+   - `offsetAt(guess - 3h) = offsetAt(23:30 UTC, Oct 24) = 120` (CEST). `utc = 02:30 - 02:00 = 00:30 UTC`. `offsetAt(00:30) = 120`. Valid.
+   - Both found. Return min = 00:30. ✓
+   
+   Now, what about a case where the probes DON'T capture the pre-transition offset for an overlap?
+   - This would happen if the pre-transition zone is more than 3h before `guess`.
+   - For an overlap of 1h duration, the pre-transition zone ends at the transition time, and the post-transition zone starts at the same time. `guess` is in the post-transition zone. The pre-transition zone is at most `overlap_duration` before `guess`.
+   - For a 1h overlap, the pre-transition zone is at most 1h before `guess`. So `guess - 1h` should reach it.
+   - For a 2h overlap (rare), `guess - 2h` should reach it.
+   - With probes at ±3h, we should always capture both zones. ✓
+   
+   I think this approach is solid. Let me also handle the edge case where `offsetAt` might return a "24:00" hour (some ICU versions do this for midnight).
+   
+   Let me now write the final code:
+   
+   ```typescript
+   export function serientermine(s: {
+     startDatum: string;
+     uhrzeit: string;
+     zeitzone: string;
+     intervallWochen: number;
+     anzahl: number;
+     ausnahmen?: string[];
+   }): string[] {
+     const startParts = s.startDatum.split("-");
+     const startYear = Number(startParts[0]);
+     const startMonth = Number(startParts[1]);
+     const startDay = Number(startParts[2]);
+     
+     const timeParts = s.uhrzeit.split(":");
+     const uhr = Number(timeParts[0]);
+     const min = Number(timeParts[1]);
+     
+     const ausnahmen = new Set(s.ausnahmen ?? []);
+     const baseMs = Date.UTC(startYear, startMonth - 1, startDay);
+     const MS_PER_DAY = 86_400_000;
+     
+     const dtf = new Intl.DateTimeFormat("en-US", {
+       timeZone: s.zeitzone,
+       year: "numeric",
+       month: "2-digit",
+       day: "2-digit",
+       hour: "2-digit",
+       minute: "2-digit",
+       second: "2-digit",
+       hour12: false,
+     });
+     
+     function offsetMinutes(utcMs: number): number {
+       const parts = dtf.formatToParts(new Date(utcMs));
+       let y = 0, mo = 0, d = 0, h = 0, mi = 0;
+       for (const p of parts) {
+         switch (p.type) {
+           case "year": y = +p.value; break;
+           case "month": mo = +p.value; break;
+           case "day": d = +p.value; break;
+           case "hour": h = +p.value; break;
+           case "minute": mi = +p.value; break;
+         }
+       }
+       if (h === 24) h = 0;
+       return Math.round((Date.UTC(y, mo - 1, d, h, mi) - utcMs) / 60000);
+     }
+     
+     function toUtc(y: number, mo: number, d: number): number {
+       const guess = Date.UTC(y, mo - 1, d, uhr, min);
+       
+       // Probe at ±3h to capture all relevant offsets
+       const off1 = offsetMinutes(guess - 3 * 3600000);
+       const off2 = offsetMinutes(guess);
+       const off3 = offsetMinutes(guess + 3 * 3600000);
+       
+       const offsets = new Set<number>([off1, off2, off3]);
+       
+       const valid: number[] = [];
+       for (const off of offsets) {
+         const utc = guess - off * 60000;
+         if (offsetMinutes(utc) === off) {
+           valid.push(utc);
+         }
+       }
+       
+       if (valid.length > 0) {
+         return Math.min(...valid);
+       }
+       
+       // Gap: shift forward using the pre-transition (smaller) offset
+       const off_min = Math.min(off1, off2, off3);
+       return guess - off_min * 60000;
+     }
+     
+     const result: string[] = [];
+     
+     for (let i = 0; i < s.anzahl; i++) {
+       const dateMs = baseMs + i * s.intervallWochen * 7 * MS_PER_DAY;
+       const dt = new Date(dateMs);
+       const y = dt.getUTCFullYear();
+       const mo = dt.getUTCMonth() + 1;
+       const d = dt.getUTCDate();
+       
+       const key = `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+       if (ausnahmen.has(key)) continue;
+       
+       result.push(new Date(toUtc(y, mo, d)).toISOString());
+     }
+     
+     return result;
+   }
+   ```
+   
+   Wait, I need to double-check the "gap" formula one more time. For the gap case, I use `off_min = min(off1, off2, off3)`. Is this always the pre-transition offset?
+   
+   For a spring forward (gap):
+   - Pre-transition offset < post-transition offset.
+   - `off1` (3h before guess) might be pre or post.
+   - `off2` (at guess) might be pre or post.
+   - `off3` (3h after guess) is likely post.
+   - `min` gives the pre-transition offset. ✓
+   
+   For a fall back (overlap):
+   - Pre-transition offset > post-transition offset.
+   - `min` gives the post-transition offset.
+   - But for an overlap, we don't reach the gap formula (we find valid candidates). So it doesn't matter.
+   
+   What if the probes all give the post-transition offset (for a spring forward)?
+   - This happens when `guess` is far from the transition (e.g., US with 5h offset).
+   - `off1 = off2 = off3 = pre_transition_offset` (all before the transition).
+   - `min = pre_transition_offset`. ✓
+   
+   What if the probes give a mix?
+   - `off1 = pre`, `off2 = post`, `off3 = post`.
+   - `min = pre`. ✓
+   
+   OK, I'm fairly confident this works. But let me also think about a potential issue: what if `offsetMinutes(guess - 3h)` is in a completely different timezone offset (e.g., a different day's transition)?
+   
+   For example, if there's a transition on the previous day and another on this day. The probe at `guess - 3h` might be on the previous day's transition. But since we're looking for offsets relevant to THIS local time, using the wrong offset would give a wrong candidate that fails verification. So it's safe.
+   
+   Actually, there's another potential issue. The `offsetMinutes` function uses `Date.UTC(y, mo - 1, d, h, mi)` which might overflow to the next day if `h` is 24. I handle the `h === 24` case. But what about the "24:00" case for other hours? Some ICU versions report "24" for midnight. I handle that.
+   
+   But there's another issue: `formatToParts` might return "24:00" for midnight in some locales/versions. The "en-US" locale with `hour12: false` should return "00" for midnight, but some ICU versions return "24". I handle that with the `if (h === 24) h = 0` check.
+   
+   Let me also consider: what if the `offsetMinutes` function gives a slightly wrong result due to rounding? The `Math.round` should handle this, since the difference should be a whole number of minutes.
+   
+   Actually, there's a potential issue with the `Date.UTC` call in `offsetMinutes`. If `h = 24` and `mi = 0`, `Date.UTC(y, mo-1, d, 24, 0)` is equivalent to `Date.UTC(y, mo-1, d+1, 0, 0)`, which is the next day. But I handle `h === 24` by setting `h = 0`, so `Date.UTC(y, mo-1, d, 0, 0)` is midnight of the same day. This should be correct.
+   
+   Hmm wait, actually, there's a subtle issue. If `formatToParts` returns hour "24" and minute "00" for midnight, and I set `h = 0`, then `Date.UTC(y, mo-1, d, 0, 0)` is midnight of day `d`. But the "24:00" actually refers to midnight of day `d+1`. So the offset calculation would be wrong by one day.
+   
+   Let me think about when this happens. `Intl.DateTimeFormat` with `hour12: false` in "en-US" locale: for midnight, it might return "24" (end of day) or "00" (start of day). If it returns "24" for the end of day, then the date is the previous day and the time is 24:00.
+   
+   Actually, the `formatToParts` returns the date and time as separate fields. If the time is midnight, it could be:
+   - Day `d`, hour "00", minute "00" → midnight start of day `d`
+   - Day `d-1`, hour "24", minute "00" → midnight end of day `d-1`
+   
+   In the second case, `Date.UTC(y, mo-1, d-1, 24, 0)` = `Date.UTC(y, mo-1, d, 0, 0)` (since 24:00 on day d-1 is 00:00 on day d). But if I set `h = 0`, I get `Date.UTC(y, mo-1, d-1, 0, 0)`, which is midnight of day `d-1`, not `d`. This is wrong!
+   
+   So I need to handle the "24" case differently. Instead of setting `h = 0`, I should add 1 to the day:
+   
+   ```
+   if (h === 24) {
+     d += 1;
+     h = 0;
+   }
+   ```
+   
+   Let me update the code.
+   
+   Actually, let me reconsider. The `Intl.DateTimeFormat` with `hourCycle: "h23"` (which is what `hour12: false` maps to in modern ICU) should return "00" for midnight, not "24". But older ICU versions might return "24". To be safe, I'll handle both cases.
+   
+   Actually, in modern Node.js (v26), `Intl.DateTimeFormat` should use the latest ICU, which returns "00" for midnight with `hour12: false`. But to be safe, I'll handle the "24" case.
+   
+   Let me also think about another issue: the `offsetMinutes` function computes the offset as `localAsUtc - utcMs`. If `localAsUtc` is computed from the formatted parts, and the parts include "24" for midnight, the `Date.UTC` call would give the wrong result. So handling "24" is important.
+   
+   OK, let me also think about whether my approach handles

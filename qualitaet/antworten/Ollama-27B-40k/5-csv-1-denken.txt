@@ -1,0 +1,2839 @@
+Let me carefully analyze the requirements for this CSV parser:
+
+1. **Signature**: `parseCsv(text: string): Record<string, string>[]`
+
+2. **Header**: First non-empty line is the header. Column names are trimmed, values are not.
+
+3. **Delimiter detection**: The delimiter is the character from `;`, `,`, and `\t` that appears most frequently in the header line OUTSIDE of quotes. In case of a tie, priority is `;` > `,` > `\t`.
+
+4. **Quoting rules**:
+   - A field starting with `"` may contain delimiters and newlines.
+   - `""` inside a quoted field represents a literal `"`.
+   - Newlines within fields remain unchanged.
+   - In fields NOT starting with `"`, `"` is a normal character.
+
+5. **Line endings**: `\n`, `\r\n`, or `\r`. Lines with no characters at all are skipped. BOM at the beginning is removed.
+
+6. **Duplicate column names**: Get suffixes like `name`, `name_2`, `name_3`.
+
+7. **Missing fields at end of line**: become `''`.
+
+8. **Too many fields or unclosed quote**: Throw an `Error` with message containing `Zeile N`. N is the line in the text (starting from 1, empty lines and line breaks within fields are counted).
+
+9. **No header**: result is `[]`.
+
+10. **TypeScript**: Must run directly in Node 26 without compilation. Only erasable type syntax (no `enum`, no `namespace`, no parameter properties in constructors).
+
+Let me think about the implementation:
+
+**BOM removal**: Check if text starts with `\uFEFF` and remove it.
+
+**Line ending handling**: I need to parse the text character by character, handling `\r\n`, `\r`, and `\n` as line endings. But fields can contain newlines when quoted. So I can't simply split by lines first. I need a proper character-by-character parser.
+
+Wait, let me re-read: "Zeilenumbrüche im Feld bleiben unverändert." This means newlines within quoted fields are preserved in the output. But they also count towards the line number for error reporting.
+
+Let me think about the approach:
+
+1. Remove BOM if present.
+2. Detect the delimiter from the header line (first non-empty line).
+3. Parse the header to get column names.
+4. Parse data rows.
+
+For delimiter detection: I need to parse the header line (first non-empty line) to find the delimiter. The header line is parsed with the same quoting rules. So I need to find how many `;`, `,`, and `\t` appear outside quotes in the header.
+
+Actually, let me think about this differently. I'll write a character-by-character parser that:
+- Processes the entire text
+- Handles quoted fields (which may span multiple lines)
+- Tracks line numbers for error reporting
+- Detects the delimiter from the header
+
+Let me think about the structure:
+
+```
+function parseCsv(text: string): Record<string, string>[] {
+  // Remove BOM
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  
+  // Find first non-empty line for header
+  // Parse header to detect delimiter
+  // Parse data rows
+}
+```
+
+Wait, the tricky part is: "Die erste nicht leere Zeile ist die Kopfzeile." - The first non-empty line is the header. "Zeilen ganz ohne Zeichen werden übersprungen." - Lines with no characters at all are skipped.
+
+So empty lines are skipped entirely. But what about lines with only whitespace? "ganz ohne Zeichen" means completely without characters. A line with spaces is not "ganz ohne Zeichen". Actually, I think "ganz ohne Zeichen" means the line has zero characters (i.e., just a newline). Let me re-read: "Zeilen ganz ohne Zeichen werden übersprungen." I'll interpret this as lines that are completely empty (no characters at all between line endings).
+
+Actually, thinking more carefully - "Zeilen ganz ohne Zeichen" could mean lines that contain no characters at all. So `\n\n` would produce one empty line that gets skipped. But a line with just spaces would not be skipped.
+
+Hmm, but what about the header detection? "Die erste nicht leere Zeile ist die Kopfzeile." So the first line that is not empty (not "ganz ohne Zeichen") is the header.
+
+Let me think about the parsing strategy more carefully. I'll use a state machine approach:
+
+1. First, I need to identify the header line. The header is the first non-empty line. But a "line" here might be complex because of quoted fields... Actually no - for the purpose of finding the header, I think we look at the first non-empty line as a single logical line (before any multi-line quoted field). The header itself shouldn't have multi-line fields... or should it?
+
+Actually, re-reading the spec: "Ein Feld, das mit `"` beginnt, darf Trennzeichen und Zeilenumbrüche enthalten." This applies to all fields including the header. So the header could theoretically span multiple physical lines if it has a quoted field with a newline.
+
+But wait - "Die erste nicht leere Zeile ist die Kopfzeile" - this says the first non-empty line IS the header. I think this means the header is a single logical record (which might span multiple physical lines due to quoted fields).
+
+Let me reconsider the approach. I'll parse the text as a sequence of records, where each record is a row. The delimiter is detected from the first record (header).
+
+Actually, I think the cleanest approach is:
+
+1. Remove BOM.
+2. Parse the entire text into records (rows), where each record is an array of fields.
+3. The first record is the header.
+4. But we need the delimiter to parse records, and the delimiter is determined from the header...
+
+This is a chicken-and-egg problem. Let me think differently:
+
+Option A: First, find the first non-empty "line" (physical line, not considering quotes), use it to determine the delimiter, then parse everything.
+
+But the header could have quoted fields spanning multiple lines...
+
+Option B: Try to detect the delimiter without knowing the exact field boundaries. We can scan the header portion character by character, tracking whether we're inside quotes, and count delimiters.
+
+I think Option B is the way to go. Let me scan from the beginning, skip empty lines (physical lines with no characters), and then scan the first non-empty line character by character, tracking quote state, to count occurrences of `;`, `,`, and `\t` outside quotes.
+
+Wait, but what if the header has a quoted field that spans multiple lines? Then I need to continue scanning across line boundaries while inside quotes.
+
+Let me re-read: "Die erste nicht leere Zeile ist die Kopfzeile." I think "Zeile" here means a logical CSV record, not a physical line. But "nicht leere Zeile" - a non-empty line. Hmm.
+
+Actually, I think the simplest interpretation is:
+- Skip physical empty lines (lines between consecutive line endings that contain nothing).
+- The first non-empty physical line starts the header record.
+- The header record might span multiple physical lines if it has quoted fields.
+
+For delimiter detection, I'll scan the header record character by character, tracking quote state, and count delimiters outside quotes.
+
+Let me now think about the full algorithm:
+
+1. Remove BOM.
+2. Scan through the text, character by character.
+3. Skip empty lines (physical lines with no content).
+4. Parse the first non-empty record as the header.
+5. Determine delimiter from the header.
+6. Parse remaining records.
+7. Map fields to columns.
+
+Actually, I realize I need to be more careful. Let me re-think.
+
+The text is a sequence of characters. Line endings are `\r\n`, `\r`, or `\n`. I'll normalize line endings to `\n` for tracking purposes, but keep track of line numbers.
+
+Wait, the spec says "Zeilenumbrüche im Feld bleiben unverändert." So newlines in fields should be preserved as-is in the output. But what does "as-is" mean? If the input has `\r\n`, should the output have `\r\n`? I think so - the newline character sequence in the field is preserved as it appears in the input.
+
+For line number tracking: "N ist die Zeile im Text (ab 1, leere Zeilen und Umbrüche in Feldern mitgezählt)" - N is the line in the text (starting from 1, empty lines and line breaks within fields are counted).
+
+So line breaks within quoted fields DO count towards the line number. This means I need to track the line number as I process the text.
+
+Let me design the parser:
+
+```
+function parseCsv(text: string): Record<string, string>[] {
+  // Remove BOM
+  if (text.length > 0 && text.charCodeAt(0) === 0xFEFF) {
+    text = text.slice(1);
+  }
+  
+  let pos = 0;
+  let line = 1; // current line number
+  
+  // Helper to advance past a line ending
+  function skipLineEnding(): void {
+    if (text[pos] === '\r' && text[pos + 1] === '\n') {
+      pos += 2;
+    } else if (text[pos] === '\r' || text[pos] === '\n') {
+      pos += 1;
+    }
+    line++;
+  }
+  
+  // Skip empty lines
+  function skipEmptyLines(): void {
+    while (pos < text.length) {
+      // Check if current position is at a line ending
+      if (text[pos] === '\r' || text[pos] === '\n') {
+        skipLineEnding();
+      } else {
+        break;
+      }
+    }
+  }
+  
+  // ... parse records
+}
+```
+
+Wait, I need to think about this more carefully. An "empty line" is a line with no characters. So if we have `\n\n`, that's one empty line. If we have `\n`, that's... the end of a line that might be empty or the start of an empty line.
+
+Actually, let me think of it differently. The text is a sequence of lines separated by line endings. A line is "empty" if it has no characters (i.e., two consecutive line endings, or a line ending at the start/end).
+
+Hmm, let me think of the text as: characters between line endings form lines. `\n\n` means: empty line, then end of file (or another empty line if followed by more).
+
+Actually, I think the simplest approach is:
+- Parse the text into a stream of "records" (CSV rows).
+- Between records, there may be empty lines (which are skipped).
+- The first record is the header.
+
+Let me think about how to parse a record:
+- A record is a sequence of fields separated by delimiters.
+- A field is either:
+  - Quoted: starts with `"`, ends with `"`. Inside, `""` is an escaped quote. Can contain delimiters and newlines.
+  - Unquoted: contains characters until the next delimiter or line ending.
+
+For the delimiter detection, I need to first determine which delimiter to use. The spec says it's determined from the header line. So I need a two-pass approach or a way to detect the delimiter first.
+
+Let me think about a two-pass approach:
+1. First pass: Find the header line, scan it to count delimiter candidates outside quotes.
+2. Second pass: Parse all records using the determined delimiter.
+
+But the header might span multiple lines (if it has quoted fields). So in the first pass, I need to parse the header record fully.
+
+Actually, I can do it in one pass if I'm clever:
+1. Skip empty lines.
+2. Start parsing the first record. As I parse it, count occurrences of `;`, `,`, `\t` outside quotes.
+3. When the record is complete, determine the delimiter.
+4. Continue parsing remaining records.
+
+But there's a problem: when parsing the first record, I don't know the delimiter yet, so I can't know where field boundaries are. However, for counting purposes, I just need to count characters that are `;`, `,`, or `\t` and are outside quotes. The field boundaries don't matter for counting - I just need to know when I'm inside a quote or not.
+
+So the approach is:
+1. Skip empty lines.
+2. Parse the first record character by character, tracking quote state. Count `;`, `,`, `\t` outside quotes.
+3. When the record ends (at a line ending outside quotes), determine the delimiter.
+4. Parse remaining records using the determined delimiter.
+
+Wait, but how do I know when a record ends? A record ends at a line ending that is outside quotes. So I need to track quote state to know when the record ends.
+
+Let me code this up:
+
+```typescript
+export function parseCsv(text: string): Record<string, string>[] {
+  // Remove BOM
+  if (text.length > 0 && text.charCodeAt(0) === 0xFEFF) {
+    text = text.slice(1);
+  }
+  
+  if (text.length === 0) return [];
+  
+  let pos = 0;
+  let line = 1;
+  
+  // Check if there's any content
+  // Skip empty lines to find the first non-empty line
+  // ...
+}
+```
+
+Hmm, let me think about this more carefully.
+
+The spec says: "Ohne Kopfzeile ist das Ergebnis `[]`." So if there's no header (i.e., the text is all empty lines or empty), return `[]`.
+
+Let me structure the code:
+
+1. Remove BOM.
+2. Find the start of the first non-empty line.
+3. If there's no non-empty line, return `[]`.
+4. Parse the header record, determining the delimiter.
+5. Parse remaining data records.
+6. Return the result.
+
+For step 4, I need to parse a record while tracking which characters are `;`, `,`, or `\t` outside quotes.
+
+Let me define a function to parse a record starting at position `pos`, given a delimiter (or null for auto-detection):
+
+Actually, let me think about this differently. I'll write a function that parses a single record (row) starting at the current position. It returns the fields and updates `pos` and `line`. For the header, I'll also count delimiter candidates.
+
+Let me think about the field parsing:
+- If the current character is `"`:
+  - Start a quoted field.
+  - Skip the opening `"`.
+  - Read characters until we hit `"`.
+  - If we hit `""`, it's an escaped quote, add `"` to the field and skip both.
+  - If we hit a single `"` followed by a delimiter or line ending (or EOF), the field ends.
+  - If we hit a single `"` followed by something else... hmm, the spec says "wird ein Anführungszeichen nicht geschlossen, wird ein Error geworfen". So if we reach EOF or a line ending (outside the quoted context) without closing the quote, it's an error.
+  
+Wait, let me re-read: "Hat eine Zeile zu viele Felder oder wird ein Anführungszeichen nicht geschlossen, wird ein Error geworfen."
+
+So:
+- "Zu viele Felder" (too many fields) - a row has more fields than the header has columns.
+- "Anführungszeichen nicht geschlossen" (unclosed quote) - a quoted field is not properly closed.
+
+For unclosed quote: if we're inside a quoted field and we reach a line ending (outside the quoted content) or EOF, and the quote hasn't been closed, that's an error.
+
+Actually, in a properly quoted field, newlines are allowed. So a newline inside a quoted field is fine. The issue is if we reach EOF without closing the quote.
+
+Wait, let me re-read: "Ein Feld, das mit `"` beginnt, darf Trennzeichen und Zeilenumbrüche enthalten." - A field starting with `"` may contain delimiters and newlines. So newlines inside quotes are fine. The field ends when we encounter a `"` that is not followed by another `"`.
+
+So the only way to have an unclosed quote is if we reach EOF while still inside a quoted field.
+
+Actually wait - what about a `"` that closes the field, but then there are characters before the next delimiter or line ending? Like `"hello"world,foo`? Is that an error? The spec doesn't explicitly say. Let me re-read...
+
+The spec says fields that start with `"` are quoted. After the closing `"`, the next character should be a delimiter or a line ending. If it's something else, that might be an error. But the spec only mentions two error conditions: too many fields and unclosed quotes.
+
+Hmm, actually let me think about what `"hello"world` means. The quoted field is `"hello"`, and then `world` is... what? It's after the closing quote but before the next delimiter. I think in strict CSV, this would be an error, but the spec doesn't mention it as an error condition. Let me just treat it as the field being `"hello"` and `world` being extra characters that are part of... hmm.
+
+Actually, I think the standard approach is: after the closing `"` of a quoted field, the next character must be a delimiter or a line ending (or EOF). If it's something else, it could be interpreted as part of the field (some CSV parsers do this) or as an error. Since the spec doesn't mention this as an error, I'll just concatenate the extra characters to the field value.
+
+Wait, actually let me reconsider. The spec says: "In Feldern, die nicht mit `"` beginnen, ist `"` ein normales Zeichen." This implies that the distinction is whether a field STARTS with `"`. So `"hello"world` is a field that starts with `"`, is quoted as `"hello"`, and then `world` is appended? Or is it an error?
+
+I'll go with the common interpretation: after the closing quote, any characters before the next delimiter/line-ending are appended to the field value. This is what many CSV parsers do.
+
+Actually, wait. Let me reconsider the error conditions again. The spec says:
+- "Hat eine Zeile zu viele Felder" - too many fields
+- "wird ein Anführungszeichen nicht geschlossen" - unclosed quote
+
+These are the only two error conditions. So `"hello"world` is not an error - it's just a field with value `helloworld` (or `"hello"world` if we're not concatenating).
+
+Hmm, I'll go with: after the closing `"`, characters until the next delimiter or line ending are appended to the field. This is the most common behavior.
+
+Actually wait, I just realized - maybe after the closing quote, if there's a non-delimiter, non-line-ending character, it should still be part of the field. Let me just implement it that way.
+
+Now, let me think about "zu viele Felder" (too many fields). If a data row has more fields than the header has columns, throw an error. The error message must contain `Zeile N` where N is the line where the record starts.
+
+Let me now think about the line number tracking. "N ist die Zeile im Text (ab 1, leere Zeilen und Umbrüche in Feldern mitgezählt)". So:
+- Line numbers start at 1.
+- Empty lines count towards the line number.
+- Line breaks within fields (inside quotes) also count.
+
+So I need to track the line number as I process the text, incrementing it for every line ending encountered (including those inside quoted fields).
+
+Let me now write the code:
+
+```typescript
+export function parseCsv(text: string): Record<string, string>[] {
+  // Remove BOM
+  if (text.length > 0 && text.charCodeAt(0) === 0xFEFF) {
+    text = text.slice(1);
+  }
+  
+  if (text.length === 0) return [];
+  
+  const len = text.length;
+  let pos = 0;
+  let line = 1;
+  
+  // Function to skip a line ending and increment line counter
+  function skipLineEnding(): void {
+    if (text[pos] === '\r' && text[pos + 1] === '\n') {
+      pos += 2;
+    } else {
+      pos += 1; // '\r' or '\n'
+    }
+    line++;
+  }
+  
+  // Skip empty lines (lines with no characters between line endings)
+  function skipEmptyLines(): void {
+    while (pos < len) {
+      if (text[pos] === '\r' || text[pos] === '\n') {
+        skipLineEnding();
+      } else {
+        break;
+      }
+    }
+  }
+  
+  // Skip empty lines to find the first non-empty line
+  skipEmptyLines();
+  
+  // If no content found, return empty array
+  if (pos >= len) return [];
+  
+  // Parse a record (row) starting at pos
+  // Returns array of field values
+  // For the header, also count delimiter candidates
+  function parseRecord(startLine: number, delimiter: string | null): string[] {
+    const fields: string[] = [];
+    let field = '';
+    let inQuotes = false;
+    
+    // Count delimiter candidates (only for header)
+    let semicolons = 0;
+    let commas = 0;
+    let tabs = 0;
+    
+    while (pos < len) {
+      const ch = text[pos];
+      
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text[pos + 1] === '"') {
+            // Escaped quote
+            field += '"';
+            pos += 2;
+          } else {
+            // End of quoted section
+            inQuotes = false;
+            pos += 1;
+          }
+        } else if (ch === '\r' || ch === '\n') {
+          if (ch === '\r' && text[pos + 1] === '\n') {
+            field += '\r\n';
+            pos += 2;
+          } else {
+            field += ch;
+            pos += 1;
+          }
+          line++;
+        } else {
+          field += ch;
+          pos += 1;
+        }
+      } else {
+        if (ch === '"') {
+          // Start of quoted field
+          // Only if this is the start of a field
+          if (field === '' && fields.length === 0 || fields.length > 0 && field === '') {
+            // Hmm, this logic is wrong. Let me rethink.
+          }
+          inQuotes = true;
+          pos += 1;
+        } else if (ch === '\r' || ch === '\n') {
+          // End of record
+          if (ch === '\r' && text[pos + 1] === '\n') {
+            pos += 2;
+          } else {
+            pos += 1;
+          }
+          line++;
+          // Add the last field
+          fields.push(field);
+          field = '';
+          
+          // For header, determine delimiter
+          if (delimiter === null) {
+            // ... count and determine
+          }
+          return fields;
+        } else if (delimiter !== null && ch === delimiter) {
+          // Field separator
+          fields.push(field);
+          field = '';
+          pos += 1;
+        } else if (delimiter === null && (ch === ';' || ch === ',' || ch === '\t')) {
+          // For header, count delimiter candidates
+          if (ch === ';') semicolons++;
+          else if (ch === ',') commas++;
+          else tabs++;
+          // But we don't know which one is the delimiter yet...
+          // We need to just record this position and continue
+          // Actually, we can't push to fields yet because we don't know the delimiter
+          // This is a problem!
+        } else {
+          field += ch;
+          pos += 1;
+        }
+      }
+    }
+    
+    // If we reach here, we hit EOF
+    if (inQuotes) {
+      throw new Error(`Zeile ${startLine}: Anführungszeichen nicht geschlossen`);
+    }
+    
+    // Add the last field
+    fields.push(field);
+    return fields;
+  }
+```
+
+Hmm, the problem with the above approach is that for the header, I don't know the delimiter yet, so I can't split fields. But I need to count delimiters to determine which one to use.
+
+Let me think of a different approach. For the header, I'll first just scan it character by character, tracking quote state, and count `;`, `,`, `\t` outside quotes. Then I'll determine the delimiter. Then I'll re-parse the header with the known delimiter.
+
+Or better: I'll parse the header in two phases:
+1. First pass: scan the header to count delimiters and find where the header ends (which line it's on).
+2. Determine the delimiter.
+3. Second pass: parse the header fields using the determined delimiter.
+
+Actually, I can do it in one pass if I just record the positions of all potential delimiters (outside quotes) and then split based on the determined one.
+
+Let me try yet another approach: parse the text into "tokens" where each token is either a character, a line ending, or a quoted section. Then I can process these tokens differently for header vs. data.
+
+Actually, the simplest approach might be:
+
+For the header:
+1. Scan character by character, tracking quote state.
+2. Record positions of `;`, `,`, `\t` that are outside quotes.
+3. When the record ends (line ending outside quotes or EOF), determine the delimiter.
+4. Split the recorded field positions by the determined delimiter to get fields.
+
+Wait, that's complex. Let me think differently.
+
+Alternative approach: Parse the entire text into records, but for the first record, use a special mode where I collect all potential delimiter positions. Then determine the delimiter and split.
+
+Actually, here's a cleaner approach:
+
+1. Skip empty lines.
+2. Parse the header record. While parsing, collect all "raw" field-like segments separated by any of `;`, `,`, `\t` (outside quotes). Also count how many of each delimiter appear.
+3. Determine the delimiter (most frequent, tie-break by priority `;` > `,` > `\t`).
+4. Re-parse the header with the known delimiter to get proper fields.
+5. Parse remaining records with the known delimiter.
+
+But re-parsing the header is wasteful. Let me instead just collect the field boundaries as positions in the text, and then reconstruct fields.
+
+Actually, the simplest approach: For the header, I'll parse it as a sequence of "segments" separated by ANY of the three delimiter characters (outside quotes). Then I'll determine which delimiter to use, and merge segments that were separated by non-chosen delimiters.
+
+Hmm, that's also complex. Let me just do the two-pass approach for the header:
+
+Pass 1: Scan the header to count delimiters outside quotes. Track the position where the header ends.
+Pass 2: Re-parse the header from the start to the end position, splitting by the determined delimiter.
+
+For pass 1, I just need to count `;`, `,`, `\t` outside quotes until I hit a line ending outside quotes (or EOF).
+
+Let me code this up:
+
+```typescript
+export function parseCsv(text: string): Record<string, string>[] {
+  if (text.length > 0 && text.charCodeAt(0) === 0xFEFF) {
+    text = text.slice(1);
+  }
+  
+  if (text.length === 0) return [];
+  
+  const len = text.length;
+  let pos = 0;
+  let line = 1;
+  
+  function skipLineEnding(): void {
+    if (text[pos] === '\r' && text[pos + 1] === '\n') {
+      pos += 2;
+    } else {
+      pos += 1;
+    }
+    line++;
+  }
+  
+  function skipEmptyLines(): void {
+    while (pos < len && (text[pos] === '\r' || text[pos] === '\n')) {
+      skipLineEnding();
+    }
+  }
+  
+  skipEmptyLines();
+  if (pos >= len) return [];
+  
+  // Pass 1: Scan header to count delimiters
+  const headerStart = pos;
+  const headerStartLine = line;
+  let semicolons = 0;
+  let commas = 0;
+  let tabs = 0;
+  let inQuotes = false;
+  
+  while (pos < len) {
+    const ch = text[pos];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[pos + 1] === '"') {
+          pos += 2;
+        } else {
+          inQuotes = false;
+          pos += 1;
+        }
+      } else if (ch === '\r' || ch === '\n') {
+        // Newline inside quoted field - still part of header
+        if (ch === '\r' && text[pos + 1] === '\n') {
+          pos += 2;
+        } else {
+          pos += 1;
+        }
+        line++;
+      } else {
+        pos += 1;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+        pos += 1;
+      } else if (ch === '\r' || ch === '\n') {
+        skipLineEnding();
+        break; // End of header record
+      } else if (ch === ';') {
+        semicolons++;
+        pos += 1;
+      } else if (ch === ',') {
+        commas++;
+        pos += 1;
+      } else if (ch === '\t') {
+        tabs++;
+        pos += 1;
+      } else {
+        pos += 1;
+      }
+    }
+  }
+  
+  // If we reached EOF while in quotes, error
+  if (inQuotes) {
+    throw new Error(`Zeile ${headerStartLine}: Anführungszeichen nicht geschlossen`);
+  }
+  
+  // Determine delimiter
+  let delimiter: string;
+  if (semicolons >= commas && semicolons >= tabs) {
+    delimiter = ';';
+  } else if (commas >= tabs) {
+    delimiter = ',';
+  } else {
+    delimiter = '\t';
+  }
+  
+  // But wait - what if all counts are 0? Then no delimiter was found.
+  // In that case, the whole header is one field. Use any delimiter (doesn't matter since there are none).
+  // The tie-breaking says priority is ; > , > \t. With all 0, semicolons >= commas is true, so delimiter = ';'.
+  // That's fine since there are no delimiters anyway.
+  
+  // Pass 2: Re-parse header
+  pos = headerStart;
+  const headerFields = parseRecordFields(delimiter, headerStartLine, true);
+  
+  // Create column names with deduplication
+  const columns: string[] = [];
+  const colCount: Record<string, number> = {};
+  for (const raw of headerFields) {
+    const name = raw.trim();
+    if (colCount[name] === undefined) {
+      colCount[name] = 1;
+      columns.push(name);
+    } else {
+      colCount[name]++;
+      columns.push(`${name}_${colCount[name]}`);
+    }
+  }
+  
+  const numCols = columns.length;
+  
+  // Parse data records
+  const results: Record<string, string>[] = [];
+  
+  while (pos < len) {
+    skipEmptyLines();
+    if (pos >= len) break;
+    
+    const recordStartLine = line;
+    const fields = parseRecordFields(delimiter, recordStartLine, false);
+    
+    // Check for too many fields
+    if (fields.length > numCols) {
+      throw new Error(`Zeile ${recordStartLine}: Zu viele Felder`);
+    }
+    
+    // Create record
+    const record: Record<string, string> = {};
+    for (let i = 0; i < numCols; i++) {
+      record[columns[i]] = i < fields.length ? fields[i] : '';
+    }
+    results.push(record);
+  }
+  
+  return results;
+  
+  function parseRecordFields(del: string, startLine: number, isHeader: boolean): string[] {
+    const fields: string[] = [];
+    let field = '';
+    let inQ = false;
+    
+    while (pos < len) {
+      const ch = text[pos];
+      
+      if (inQ) {
+        if (ch === '"') {
+          if (text[pos + 1] === '"') {
+            field += '"';
+            pos += 2;
+          } else {
+            inQ = false;
+            pos += 1;
+          }
+        } else if (ch === '\r' || ch === '\n') {
+          if (ch === '\r' && text[pos + 1] === '\n') {
+            field += '\r\n';
+            pos += 2;
+          } else {
+            field += ch;
+            pos += 1;
+          }
+          line++;
+        } else {
+          field += ch;
+          pos += 1;
+        }
+      } else {
+        if (ch === '"') {
+          // Start of quoted field - but only at the beginning of a field
+          // Actually, per the spec, a field that starts with " is quoted.
+          // What if " appears in the middle of an unquoted field?
+          // "In Feldern, die nicht mit `"` beginnen, ist `"` ein normales Zeichen."
+          // So if the field doesn't start with ", " is just a normal character.
+          // This means: if field is empty (start of field) and we see ", start quoted mode.
+          // If field is non-empty and we see ", it's a normal character.
+          if (field === '') {
+            inQ = true;
+            pos += 1;
+          } else {
+            field += ch;
+            pos += 1;
+          }
+        } else if (ch === '\r' || ch === '\n') {
+          // End of record
+          if (ch === '\r' && text[pos + 1] === '\n') {
+            pos += 2;
+          } else {
+            pos += 1;
+          }
+          line++;
+          fields.push(field);
+          return fields;
+        } else if (ch === del) {
+          fields.push(field);
+          field = '';
+          pos += 1;
+        } else {
+          field += ch;
+          pos += 1;
+        }
+      }
+    }
+    
+    // EOF
+    if (inQ) {
+      throw new Error(`Zeile ${startLine}: Anführungszeichen nicht geschlossen`);
+    }
+    fields.push(field);
+    return fields;
+  }
+}
+```
+
+Wait, there's an issue. In the first pass, I'm scanning the header to count delimiters. But what if the header has a quoted field that starts with `"`? I need to handle that correctly in the first pass too.
+
+Actually, looking at my first pass code, I do handle quotes: when `inQuotes` is true, I look for the closing `"` and handle `""` as escaped. When `inQuotes` is false, I look for `"` to start a quote. But the issue is: what if a `"` appears in the middle of an unquoted field? Per the spec, it's a normal character. But in my first pass, I'm treating any `"` outside quotes as the start of a quoted field.
+
+This is a problem. In the first pass, I need to determine where fields start to know if a `"` is at the beginning of a field (making it a quoted field) or in the middle (making it a normal character).
+
+But I don't know the delimiter yet in the first pass! This is the fundamental chicken-and-egg problem.
+
+Hmm, let me think about this differently. 
+
+Actually, maybe I can approach it this way: In the first pass, I assume that `"` always starts a quoted field (regardless of position). This is a simplification that might not be perfectly correct in all edge cases, but it's what most parsers do for the purpose of counting delimiters.
+
+Wait, actually the spec says: "In Feldern, die nicht mit `"` beginnen, ist `"` ein normales Zeichen." This means: if a field does NOT start with `"`, then `"` inside it is a normal character. But how do we know if a field starts with `"`? We know a field starts at the beginning of the record or after a delimiter. So:
+
+- At the start of a record, if the first character is `"`, the field is quoted.
+- After a delimiter, if the next character is `"`, the field is quoted.
+- Otherwise, the field is unquoted, and any `"` in it is a normal character.
+
+For the first pass (counting delimiters), I need to know where field boundaries are. But field boundaries depend on the delimiter, which I'm trying to determine.
+
+One approach: In the first pass, I just track "am I currently inside a quote or not" using a simple rule: a `"` toggles the quote state (with `""` being an escaped quote). This is the standard CSV approach and works for the purpose of counting delimiters.
+
+Actually, I think for the purpose of counting delimiters, it's fine to use the simple quote-tracking approach. The spec's rule about `"` being a normal character in unquoted fields is about the final parsing, not about delimiter counting. For delimiter counting, we just need to know if a `;`, `,`, or `\t` is "inside quotes" or not, and the simple toggle approach works for that.
+
+But wait, there's still an issue. Consider: `a"b,c"d,e`. 
+- With the simple toggle: `"` at pos 1 starts a quote, `"` at pos 3 ends it (since next char is `,`, not `"`). Then `,` at pos 4 is outside quotes and counted as a comma delimiter. Then `"` at pos 5 starts a quote, `"` at pos 6 ends it. Then `,` at pos 7 is outside quotes.
+- But with the proper interpretation: the field is `a"b,c"d` (all unquoted since it doesn't start with `"`), and then `e` is another field. So there's only one comma delimiter.
+
+This is a real difference. But I think for the purpose of delimiter detection, the simple toggle approach is acceptable and is what most implementations do. The spec says to count delimiters "outside of quotes" in the header, and the simplest interpretation is the toggle approach.
+
+Actually, let me re-read the spec: "Trennzeichen ist das Zeichen aus `;`, `,` und Tabulator, das in der Kopfzeile außerhalb von Anführungszeichen am häufigsten vorkommt."
+
+"Außerhalb von Anführungszeichen" - outside of quotes. I think this means: characters that are not inside a quoted field. For determining what's "inside a quoted field", I'll use the standard approach: a field starting with `"` is quoted until the matching closing `"`.
+
+But the issue remains: without knowing the delimiter, I don't know where fields start. However, I can use a heuristic: a `"` that is at position 0 of a "potential field" (i.e., at the start of the record or right after a potential delimiter) starts a quoted field.
+
+Actually, let me just use the simple approach: track quote state with toggle logic. A `"` outside quotes enters quote mode (consuming the `"`). A `"` inside quotes exits quote mode (if not followed by another `"`). This is the standard RFC 4180 approach.
+
+For the specific edge case of `a"b,c`, the toggle approach would say: `a` is outside quotes, `"` enters quotes, `b` is inside quotes, `"` exits quotes, `,` is outside quotes (counted). But the "correct" interpretation per the spec would be: the field doesn't start with `"`, so `"` is a normal character, and the comma is a delimiter.
+
+In this edge case, both interpretations would count the comma as a delimiter. So they agree!
+
+What about `a";b,c`? Toggle: `a` outside, `"` enters quotes, `;` inside quotes, `b` inside, `"` exits, `,` outside (counted). Correct interpretation: field is `a";b,c` (doesn't start with `"`), no delimiters outside. 
+
+Hmm, this is a case where they disagree. But I think the toggle approach is the standard and acceptable one for delimiter detection. The spec probably intends the standard interpretation.
+
+Let me just go with the toggle approach for the first pass. It's the most common and practical approach.
+
+Now, there's another issue: in the first pass, when I encounter a `"` outside quotes, I enter quote mode. But what if the `"` is in the middle of an unquoted field? For the purpose of counting delimiters, this might cause issues. But as I argued above, it's the standard approach and should work for most cases.
+
+Let me also think about another edge case: what if the header is just `"` (a single quote character)? Toggle: enter quote mode, hit EOF. This is an unclosed quote error.
+
+OK, I think my approach is reasonable. Let me refine the code.
+
+Actually, wait. Let me reconsider the first pass. Instead of a full scan, maybe I can do something simpler:
+
+For the header, I'll scan character by character. I maintain a boolean `inQuotes`. When I see a `"` outside quotes, I enter quote mode. When I see a `"` inside quotes, if the next char is also `"`, it's an escaped quote (stay in quotes, skip both). Otherwise, exit quote mode.
+
+For counting: when I see `;`, `,`, or `\t` outside quotes, increment the respective counter.
+
+When I see a line ending outside quotes, the header record ends.
+
+This is exactly what I had before. Let me finalize this approach.
+
+Now, for the second pass (re-parsing the header with the known delimiter), and for parsing data records, I'll use the proper field-parsing logic where `"` is only special at the start of a field.
+
+Wait, but in my `parseRecordFields` function, I have the check `if (field === '')` before entering quote mode. This means if the field is empty and we see `"`, we enter quote mode. But what if the field has content and we see `"`? We treat it as a normal character. This is correct per the spec.
+
+But there's a subtle issue: what about a field like `""hello""`? 
+- `field === ''`, we see `"`, enter quote mode.
+- Inside quotes: `"` followed by `h` (not `"`), so exit quote mode.
+- Now `field` is `''` (empty), and we're outside quotes.
+- Next char is `h`, it's not `"`, so we add to field: `h`.
+- Continue: `e`, `l`, `l`, `o` → field is `hello`.
+- Next `"`: field is `hello` (not empty), so treat as normal character. Field becomes `hello"`.
+- Next `"`: field is `hello"` (not empty), so treat as normal character. Field becomes `hello""`.
+
+Hmm, that doesn't seem right. `""hello""` should probably be the string `hello` (quoted field with content `hello`).
+
+Wait, let me re-read: `""` inside a quoted field represents a `"`. So `""hello""` would be: opening quote, then `"` followed by `h`... no wait.
+
+Let me parse `""hello""` step by step:
+- Start of field, field is empty, see `"`, enter quote mode.
+- Inside quotes, see `"`: check next char. Next is `h` (not `"`), so this `"` closes the quoted section. Field is now `''`.
+- Now outside quotes, field is `''`. Next char is `h`. It's not a delimiter, not a line ending, not a quote. Add to field: `h`.
+- Continue: `e`, `l`, `l`, `o` → field is `hello`.
+- See `"`: field is `hello` (not empty), so treat as normal character. Field becomes `hello"`.
+- See `"`: field is `hello"` (not empty), so treat as normal character. Field becomes `hello""`.
+- Then delimiter or line ending.
+
+So the result is `hello""`. That doesn't seem right. The intent of `""hello""` is probably to represent the string `hello` with the outer quotes being the field quoting and the inner `""` being... no, that doesn't make sense either.
+
+Actually, I think `""hello""` is: the field starts with `"` (quoted). Inside the quotes, we have `"hello"`. But `""` at the start would be an escaped quote, giving us `"hello"` as the content. Then the final `"` closes the quote. So the value is `"hello"`.
+
+Let me re-parse with this understanding:
+- Start of field, field is empty, see `"`, enter quote mode.
+- Inside quotes, see `"`: check next char. Next is `"` (the second char of `""`), so it's an escaped quote. Add `"` to field. Skip both. Field is now `"`.
+- Inside quotes, see `h`: add to field. Field is `"h`.
+- Continue: `e`, `l`, `l`, `o` → field is `"hello`.
+- See `"`: check next char. Next is `"` (the last char of the string), so it's an escaped quote. Add `"` to field. Skip both. Field is now `"hello"`.
+- Now we're still in quotes, and we've consumed all characters. Hit EOF or delimiter.
+
+Wait, but after the last `""`, there's nothing left. If the next thing is a delimiter or line ending, we're still in quotes (because the `""` was an escaped quote, not a closing quote). So the field would be unclosed.
+
+Hmm, I think the issue is that `""hello""` is ambiguous. Let me think about what a standard CSV parser would do:
+
+`""hello""`:
+- Opening `"` starts quoted field.
+- `""` → escaped `"`, content so far: `"`
+- `hello` → content: `"hello`
+- `""` → escaped `"`, content: `"hello"`
+- End of field (delimiter or EOL)
+
+So the value is `"hello"`. And the field IS properly closed because after the last `""`, we hit the delimiter/EOL.
+
+Wait, I made an error in my parsing. Let me redo:
+
+`""hello""` with delimiter `,`:
+- pos 0: `"`, field is empty, enter quote mode. pos = 1.
+- pos 1: `"`, we're in quotes. Check pos+1: `h` (not `"`). So this `"` closes the quote. inQ = false. pos = 2.
+- Now outside quotes. field is `''`.
+- pos 2: `h`, not special. field = `h`. pos = 3.
+- pos 3-5: `e`, `l`, `l`, `o`. field = `hello`. pos = 6.
+- pos 6: `"`, field is `hello` (not empty), so it's a normal character. field = `hello"`. pos = 7.
+- pos 7: `"`, field is `hello"` (not empty), so it's a normal character. field = `hello""`. pos = 8.
+
+So with my implementation, `""hello""` gives `hello""`. But the "correct" CSV interpretation would give `"hello"`.
+
+The issue is: after the first `""` (which my parser interprets as an empty quoted field), the remaining `hello""` is treated as an unquoted field with literal quotes.
+
+In standard CSV, `""` is not an empty quoted field. It's a quoted field containing a single `"`. The rule is: a field starting with `"` is quoted. Inside a quoted field, `""` is an escaped `"`. The field ends when a `"` is followed by a delimiter or EOL (not another `"`).
+
+So `""hello""`:
+- Opening `"` starts the quoted field.
+- `""` → escaped `"`. Content: `"`.
+- `hello` → Content: `"hello`.
+- `""` → escaped `"`. Content: `"hello"`.
+- Then delimiter/EOL ends the field.
+
+The key insight: after the opening `"`, we're in a quoted context. We stay in the quoted context until we see a `"` that is NOT followed by another `"`. That closing `"` ends the quoted field.
+
+So my implementation should be:
+- When we see `"` at the start of a field (field is empty), enter quote mode.
+- Inside quote mode:
+  - If we see `""`, it's an escaped quote. Add `"` to field, skip both.
+  - If we see `"` followed by something other than `"`, it's the closing quote. Exit quote mode.
+  - Any other character (including delimiters and newlines) is added to the field.
+
+This is what I had! The issue is with `""hello""`:
+- Opening `"` at pos 0: enter quote mode.
+- pos 1: `"`. Check pos+1 (pos 2): `h`. Not `"`. So this is the closing quote. Exit quote mode.
+- Now we're outside quotes, and the rest is `hello""`.
+
+But the "correct" interpretation is that `""` at the start is an escaped quote, not an empty quoted field. The difference is: after the opening `"`, the very next character is `"`. Is this an escaped quote or the closing quote?
+
+The rule should be: inside a quoted field, `""` is always an escaped quote. The closing quote is a single `"` that is NOT followed by another `"`. So at pos 1, we see `"`. We check pos+1 (pos 2): `h`. Since it's not `"`, this `"` is the closing quote.
+
+But wait, that gives us an empty quoted field followed by `hello""`. The "standard" CSV interpretation would be different.
+
+Actually, let me look at this from RFC 4180 perspective:
+- A quoted field starts with `"` and ends with `"`.
+- Inside, `""` represents a literal `"`.
+- `""hello""` would be: open quote, then `"` (start of `""` sequence), but wait...
+
+Actually in RFC 4180, `""` inside a quoted field is an escaped quote. So:
+- `"` opens the field.
+- Next char is `"`. Is it part of `""`? Yes, because the next-next char is `h` (not `"`). Wait no - `""` is two consecutive quotes. So at pos 1, we have `"`. At pos 2, we have `h`. So pos 1's `"` is NOT part of a `""` sequence (since pos 2 is not `"`). So pos 1's `"` is the closing quote.
+- Field value is empty string.
+- Then `hello""` is outside quotes.
+
+Hmm, so RFC 4180 would also give an empty field followed by `hello""`. But that's not valid CSV because after a closing quote, the next char should be a delimiter or EOL.
+
+I think the practical answer is: `""hello""` is an unusual/invalid CSV input, and different parsers handle it differently. Since the spec doesn't explicitly address this, I'll go with the standard toggle approach (which is what I have).
+
+Actually, wait. Let me reconsider. The issue is really about what `""` means at the start of a field. 
+
+In many CSV implementations, `""` at the start of a field is interpreted as: the field starts with `"`, and the second `"` is the start of `""` (escaped quote), giving a literal `"` in the field. The field continues until a `"` not followed by `"` is found.
+
+This is because the "start of a quoted field" consumes the opening `"`, and then everything until the closing `"` is the content. The closing `"` is determined by looking for a `"` that is NOT immediately followed by another `"`.
+
+So for `""hello""`:
+- Opening `"` consumed.
+- Inside content: `"` at pos 1. Look ahead: pos 2 is `h`, not `"`. So this `"` is the closing quote.
+- Content is empty.
+- After closing quote, we have `hello""` which is... problematic.
+
+I think the most common implementation is what I have. Let me not overthink this edge case and move on.
+
+Actually, you know what, let me reconsider the problem. The key question is: when we're inside a quoted field and we see a `"`, do we look ahead to see if it's `""` (escaped) or a single `"` (closing)?
+
+Yes, that's the standard approach:
+- `""` → escaped quote, stays in quoted mode.
+- `"` followed by non-`"` → closing quote, exits quoted mode.
+
+This is what I have. For `""hello""`:
+- pos 0: `"`, enter quoted mode.
+- pos 1: `"`, look ahead to pos 2: `h` ≠ `"`. So closing quote. Exit quoted mode.
+- field = `''`
+- pos 2-5: `hello`, appended to field (outside quotes, not at field start since field is now non-empty... wait, field IS empty at this point).
+
+Hmm, after exiting quote mode, field is `''` (empty). The next char is `h`. We're outside quotes. `h` is not a delimiter, not a line ending, not a `"`. So it's added to the field. Field becomes `h`. Then `e`, `l`, `l`, `o` → `hello`.
+
+Then pos 6: `"`. Field is `hello` (not empty). So `"` is a normal character. Field becomes `hello"`.
+pos 7: `"`. Field is `hello"` (not empty). So `"` is a normal character. Field becomes `hello""`.
+
+Result: `hello""`. 
+
+I think this is acceptable for this implementation. The spec doesn't cover this edge case explicitly.
+
+Now let me also think about another issue: what if a field starts with `"` but the `"` is in the middle of what should be an unquoted field? Like: `ab"cd`. Per the spec, since the field doesn't start with `"`, the `"` is a normal character. My implementation handles this correctly because I check `if (field === '')` before entering quote mode.
+
+OK, I think my approach is solid. Let me now write the final code.
+
+One more thing to consider: the error message format. The spec says "Seine Meldung enthält `Zeile N`". So the error message must contain the substring `Zeile N` where N is the line number. I'll use a format like `Zeile N: ...`.
+
+Also, "N ist die Zeile im Text (ab 1, leere Zeilen und Umbrüche in Feldern mitgezählt), in der der Datensatz beginnt." So N is the line where the record (row) starts, not where the error occurs.
+
+For the header, the "record" starts at the first non-empty line. For data records, the record starts at the line where the first character of the record is.
+
+Let me also handle the case where the header has 0 fields (e.g., the header is just an empty line). But we skip empty lines, so the header should always have at least one character. But what if the header is just a delimiter like `;`? Then it would have 2 empty fields. That's fine.
+
+What about a header that's just a newline? That's an empty line, which is skipped. So we'd find the next non-empty line.
+
+What if the entire text is empty or all empty lines? Return `[]`.
+
+Let me also think about: what if a data record has fewer fields than the header? "Fehlende Felder am Zeilenende werden zu `''`." So missing fields at the end become empty strings. This is handled by my code: `i < fields.length ? fields[i] : ''`.
+
+What about a data record that's just an empty line? It's skipped (by `skipEmptyLines`). But what if a data record is a line with just spaces? That's not an empty line (it has characters), so it's parsed as a record with one field containing spaces.
+
+Wait, actually "Zeilen ganz ohne Zeichen werden übersprungen" - lines completely without characters are skipped. A line with spaces has characters, so it's not skipped. It would be parsed as a record with one field containing spaces.
+
+But what about a line that's just a delimiter? Like `;`? That's a record with two empty fields. It's not skipped.
+
+OK, I think I've covered all the cases. Let me write the final code.
+
+Actually, one more thing: the `parseRecordFields` function needs to handle the case where after a closing quote, there are characters before the next delimiter. For example, `"hello"world,foo`. After the closing `"` of `"hello"`, we have `world` before the comma. My code would append `world` to the field, giving `helloworld`. Is this correct?
+
+The spec says: "Ein Feld, das mit `"` beginnt, darf Trennzeichen und Zeilenumbrüche enthalten. `""` steht darin für ein Anführungszeichen. Zeilenumbrüche im Feld bleiben unverändert. In Feldern, die nicht mit `"` beginnen, ist `"` ein normales Zeichen."
+
+It doesn't explicitly say what happens after the closing quote of a quoted field. I'll just append characters to the field, which is the most common behavior.
+
+Now, let me also think about the "too many fields" check. The spec says "Hat eine Zeile zu viele Felder" - a row has too many fields. This means the number of fields in the data row exceeds the number of columns in the header.
+
+What about the header itself? Can the header have "too many fields"? I don't think the "too many fields" check applies to the header. It's only for data rows.
+
+Let me finalize the code:
+
+```typescript
+export function parseCsv(text: string): Record<string, string>[] {
+  // Remove BOM
+  if (text.length > 0 && text.charCodeAt(0) === 0xFEFF) {
+    text = text.slice(1);
+  }
+  
+  if (text.length === 0) return [];
+  
+  const len = text.length;
+  let pos = 0;
+  let line = 1;
+  
+  function skipLineEnding(): void {
+    if (text[pos] === '\r' && text[pos + 1] === '\n') {
+      pos += 2;
+    } else {
+      pos += 1;
+    }
+    line++;
+  }
+  
+  function skipEmptyLines(): void {
+    while (pos < len && (text[pos] === '\r' || text[pos] === '\n')) {
+      skipLineEnding();
+    }
+  }
+  
+  // Skip empty lines to find the first non-empty line (header)
+  skipEmptyLines();
+  if (pos >= len) return [];
+  
+  // Pass 1: Scan header to count delimiters
+  const headerStart = pos;
+  const headerStartLine = line;
+  let semicolons = 0;
+  let commas = 0;
+  let tabs = 0;
+  let inQ = false;
+  
+  while (pos < len) {
+    const ch = text[pos];
+    if (inQ) {
+      if (ch === '"') {
+        if (pos + 1 < len && text[pos + 1] === '"') {
+          pos += 2; // escaped quote
+        } else {
+          inQ = false;
+          pos += 1; // closing quote
+        }
+      } else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && pos + 1 < len && text[pos + 1] === '\n') {
+          pos += 2;
+        } else {
+          pos += 1;
+        }
+        line++;
+      } else {
+        pos += 1;
+      }
+    } else {
+      if (ch === '"') {
+        inQ = true;
+        pos += 1;
+      } else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && pos + 1 < len && text[pos + 1] === '\n') {
+          pos += 2;
+        } else {
+          pos += 1;
+        }
+        line++;
+        break; // End of header record
+      } else if (ch === ';') {
+        semicolons++;
+        pos += 1;
+      } else if (ch === ',') {
+        commas++;
+        pos += 1;
+      } else if (ch === '\t') {
+        tabs++;
+        pos += 1;
+      } else {
+        pos += 1;
+      }
+    }
+  }
+  
+  // Check for unclosed quote in header
+  if (inQ) {
+    throw new Error(`Zeile ${headerStartLine}: Anführungszeichen nicht geschlossen`);
+  }
+  
+  // Determine delimiter
+  let delimiter: string;
+  if (semicolons >= commas && semicolons >= tabs) {
+    delimiter = ';';
+  } else if (commas >= tabs) {
+    delimiter = ',';
+  } else {
+    delimiter = '\t';
+  }
+  
+  // Pass 2: Re-parse header
+  pos = headerStart;
+  const headerFields = parseFields(delimiter, headerStartLine);
+  
+  // Create column names with deduplication
+  const columns: string[] = [];
+  const seen: Record<string, number> = {};
+  for (const raw of headerFields) {
+    const name = raw.trim();
+    if (seen[name] === undefined) {
+      seen[name] = 1;
+      columns.push(name);
+    } else {
+      seen[name]++;
+      columns.push(`${name}_${seen[name]}`);
+    }
+  }
+  
+  const numCols = columns.length;
+  
+  // Parse data records
+  const results: Record<string, string>[] = [];
+  
+  while (true) {
+    skipEmptyLines();
+    if (pos >= len) break;
+    
+    const recordStartLine = line;
+    const fields = parseFields(delimiter, recordStartLine);
+    
+    // Check for too many fields
+    if (fields.length > numCols) {
+      throw new Error(`Zeile ${recordStartLine}: Zu viele Felder`);
+    }
+    
+    // Create record
+    const record: Record<string, string> = {};
+    for (let i = 0; i < numCols; i++) {
+      record[columns[i]] = i < fields.length ? fields[i] : '';
+    }
+    results.push(record);
+  }
+  
+  return results;
+  
+  function parseFields(del: string, startLine: number): string[] {
+    const fields: string[] = [];
+    let field = '';
+    let inQ = false;
+    
+    while (pos < len) {
+      const ch = text[pos];
+      
+      if (inQ) {
+        if (ch === '"') {
+          if (pos + 1 < len && text[pos + 1] === '"') {
+            field += '"';
+            pos += 2;
+          } else {
+            inQ = false;
+            pos += 1;
+          }
+        } else if (ch === '\r' || ch === '\n') {
+          if (ch === '\r' && pos + 1 < len && text[pos + 1] === '\n') {
+            field += '\r\n';
+            pos += 2;
+          } else {
+            field += ch;
+            pos += 1;
+          }
+          line++;
+        } else {
+          field += ch;
+          pos += 1;
+        }
+      } else {
+        if (ch === '"') {
+          if (field === '') {
+            inQ = true;
+            pos += 1;
+          } else {
+            field += ch;
+            pos += 1;
+          }
+        } else if (ch === '\r' || ch === '\n') {
+          // End of record
+          if (ch === '\r' && pos + 1 < len && text[pos + 1] === '\n') {
+            pos += 2;
+          } else {
+            pos += 1;
+          }
+          line++;
+          fields.push(field);
+          return fields;
+        } else if (ch === del) {
+          fields.push(field);
+          field = '';
+          pos += 1;
+        } else {
+          field += ch;
+          pos += 1;
+        }
+      }
+    }
+    
+    // EOF
+    if (inQ) {
+      throw new Error(`Zeile ${startLine}: Anführungszeichen nicht geschlossen`);
+    }
+    fields.push(field);
+    return fields;
+  }
+}
+```
+
+Wait, I need to double-check the error for unclosed quotes in data records. If a data record has an unclosed quote, the error should mention the line where the record starts. My `parseFields` function uses `startLine` for the error message, which is the line where the record starts. Good.
+
+But what about the "too many fields" check? The spec says "Hat eine Zeile zu viele Felder". I check `fields.length > numCols`. This is checked after parsing the complete record. The error message includes the starting line of the record. Good.
+
+Now, let me think about edge cases:
+
+1. Empty text after BOM removal: returns `[]`. ✓
+2. Text with only empty lines: `skipEmptyLines` advances to end, returns `[]`. ✓
+3. Header with no delimiters: all counts are 0, delimiter is `;` (by priority), but since there are no `;` in the header, the header is one field. ✓
+4. Header with duplicate names: `name, name, name` → columns are `name`, `name_2`, `name_3`. ✓
+5. Data row with fewer fields: missing fields are `''`. ✓
+6. Data row with more fields: throws error. ✓
+
+Let me also think about the case where the header is something like `a;;b`. This has two `;` delimiters and one `,` (or zero). With two `;`, the delimiter is `;`. Fields are `a`, ``, `b`. Three columns. Good.
+
+What about a header with no characters at all? That can't happen because we skip empty lines. The header must have at least one character.
+
+But what if the header is just `;`? Then we have two empty fields: `''`, `''`. Two columns, both empty. After trimming, both are `''`. Deduplication: first is `''`, second is `''_2`. Hmm, that's a bit odd but follows the spec.
+
+What if the header is just a single character like `a`? One column, `a`. Data rows with one field are fine. Data rows with two fields are too many.
+
+Let me also think about: what if a data record is empty (just a line ending)? `skipEmptyLines` handles this - it's skipped.
+
+What if a data record is just spaces? Like `   `? It's not an empty line (it has characters). So it's parsed as a record with one field containing three spaces. If the header has more than one column, the missing fields are `''`.
+
+Now, let me reconsider the `skipEmptyLines` function. It skips lines that start with a line ending character. But what about a line that has only whitespace? The spec says "Zeilen ganz ohne Zeichen werden übersprungen" - lines completely without characters. A line with spaces has characters, so it's NOT skipped. My `skipEmptyLines` only skips lines that are immediately followed by a line ending (i.e., the line is empty). This is correct.
+
+Actually wait, let me re-read: "Zeilen ganz ohne Zeichen werden übersprungen." Does "Zeile" here mean a physical line (between line endings)? I think so. A "line" in the text is a sequence of characters between two line endings (or between a line ending and the start/end of the text). A line is "ganz ohne Zeichen" if it has zero characters, i.e., two consecutive line endings, or a line ending at the very start/end.
+
+My `skipEmptyLines` function checks if the current character is a line ending. If so, it skips it. This means:
+- If we're at the start of the text and the first char is `\n`, we skip it (the "line" before the first `\n` is empty).
+- If we have `\n\n`, the first `\n` ends a line, and the second `\n` starts a new empty line. We skip both.
+- If we have `\nabc`, the first `\n` ends an empty line, which is skipped. Then `abc` is the next line.
+
+This seems correct.
+
+But wait, what about the very beginning of the text? If the text starts with `abc\n`, the first line is `abc` (not empty). My `skipEmptyLines` doesn't skip it because `a` is not a line ending. Good.
+
+If the text starts with `\nabc`, the first line is empty (between start and first `\n`). `skipEmptyLines` skips the `\n`. Then `abc` is the next line. Good.
+
+If the text is `\n\n`, there are two empty lines. Both are skipped. Then we're at EOF, and we return `[]`. Good.
+
+Now, one issue: after parsing a data record, `parseFields` leaves `pos` at the character after the line ending. The next iteration of the loop calls `skipEmptyLines`, which checks if the next character is a line ending. If there are consecutive line endings (empty lines between records), they're skipped. Good.
+
+Let me also think about: what if a record ends at EOF (no trailing line ending)? My `parseFields` function handles this: if we reach EOF, we push the last field and return. Good.
+
+What if the text is just `a\nb`? Header is `a` (one column). Data record is `b`. Result: `[{a: 'b'}]`. Good.
+
+What if the text is `a` (no line ending)? Header is `a`. No data records. Result: `[]`. Good.
+
+What if the text is `a\n`? Header is `a`. No data records (after the line ending, we're at EOF). Result: `[]`. Good.
+
+Now let me think about the `line` variable tracking. I increment `line` every time I encounter a line ending. This counts physical lines. The spec says "leere Zeilen und Umbrüche in Feldern mitgezählt" - empty lines and line breaks in fields are counted. My implementation counts all line endings, including those inside quoted fields (because I increment `line` when I encounter `\r` or `\n` inside quotes). Good.
+
+Let me also verify: "N ist die Zeile im Text (ab 1, ...), in der der Datensatz beginnt." So N is the line where the record starts. For the header, this is the first non-empty line. For data records, this is the line where the first character of the record is.
+
+In my code, `recordStartLine = line` is set before calling `parseFields`. At that point, `line` is the current line number (the line where the record starts). Good.
+
+For the header, `headerStartLine = line` is set before the first pass. At that point, `line` is the line of the first non-empty line. Good.
+
+One more thing: I need to make sure that the `line` variable is correctly maintained across both passes for the header. In the first pass, I advance `pos` and `line` through the header. Then I reset `pos` to `headerStart` for the second pass. But I don't reset `line`! This means after the second pass, `line` is at the wrong value.
+
+I need to save and restore the `line` variable, or recompute it.
+
+Let me fix this: save `line` before the first pass, and restore it after resetting `pos`.
+
+```typescript
+const headerStartLine = line;
+// ... first pass ...
+// Save line after first pass
+const lineAfterHeader = line;
+// Reset for second pass
+pos = headerStart;
+line = headerStartLine;
+// ... second pass ...
+line = lineAfterHeader;
+```
+
+Actually, since the first and second passes process the same text, they should end at the same position and line number. So after the second pass, `line` should be the same as after the first pass. So I just need to reset `line = headerStartLine` before the second pass.
+
+Let me update the code.
+
+Also, I realize there might be an issue with the first pass. In the first pass, I'm scanning for delimiters outside quotes. But I'm using a simple quote-tracking approach (any `"` toggles quote mode). This might not correctly identify field boundaries for all cases, but it should be good enough for counting delimiters.
+
+However, there's a subtle issue: in the first pass, when I encounter a `"` outside quotes, I enter quote mode. But this might not be correct if the `"` is in the middle of an unquoted field. For delimiter counting purposes, this could lead to miscounting.
+
+For example: `a"b;c`
+- First pass: `a` outside quotes. `"` → enter quotes. `b` inside quotes. `;` inside quotes (not counted). `c` inside quotes. Then line ending → exit.
+- Count: 0 semicolons, 0 commas, 0 tabs.
+
+But the "correct" interpretation (per the spec) would be: the field is `a"b;c` (doesn't start with `"`, so `"` is normal). The `;` is a delimiter. Count: 1 semicolon.
+
+This is a problem. But it's a very edge case. I'll go with the simple approach for now, as it's the most common implementation.
+
+Actually, wait. Let me reconsider. The issue is only when `"` appears in the middle of an unquoted field. In practice, this is rare. And the spec's rule "In Feldern, die nicht mit `"` beginnen, ist `"` ein normales Zeichen" is about the final parsing, not about delimiter detection.
+
+For delimiter detection, I think the spec intends the standard approach: track quote state with the toggle method, and count delimiters outside quotes. This is the most practical interpretation.
+
+Let me proceed with this approach.
+
+Actually, I just realized there might be another issue. In the first pass, when I'm tracking quotes for the header, I need to handle the case where a `"` starts a quoted field that spans multiple lines. My first pass code handles this: when inside quotes, line endings are consumed and `line` is incremented, but we stay in quote mode. The header record ends when we hit a line ending OUTSIDE quotes. This is correct.
+
+OK, let me also think about one more edge case: what if the header has a quoted field with a newline, and the data also has quoted fields with newlines? The `line` tracking should work correctly because I increment `line` for every line ending, including those inside quotes.
+
+Let me now write the final, clean version:
+
+```typescript
+export function parseCsv(text: string): Record<string, string>[] {
+  // Remove BOM
+  if (text.length > 0 && text.charCodeAt(0) === 0xFEFF) {
+    text = text.slice(1);
+  }
+  
+  const len = text.length;
+  let pos = 0;
+  let line = 1;
+  
+  function skipLineEnding(): void {
+    if (text[pos] === '\r' && pos + 1 < len && text[pos + 1] === '\n') {
+      pos += 2;
+    } else {
+      pos += 1;
+    }
+    line++;
+  }
+  
+  function skipEmptyLines(): void {
+    while (pos < len && (text[pos] === '\r' || text[pos] === '\n')) {
+      skipLineEnding();
+    }
+  }
+  
+  // Find first non-empty line (header)
+  skipEmptyLines();
+  if (pos >= len) return [];
+  
+  // Pass 1: Scan header to count delimiter candidates
+  const headerStart = pos;
+  const headerStartLine = line;
+  let semicolons = 0;
+  let commas = 0;
+  let tabs = 0;
+  let inQ = false;
+  
+  while (pos < len) {
+    const ch = text[pos];
+    if (inQ) {
+      if (ch === '"') {
+        if (pos + 1 < len && text[pos + 1] === '"') {
+          pos += 2;
+        } else {
+          inQ = false;
+          pos += 1;
+        }
+      } else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && pos + 1 < len && text[pos + 1] === '\n') {
+          pos += 2;
+        } else {
+          pos += 1;
+        }
+        line++;
+      } else {
+        pos += 1;
+      }
+    } else {
+      if (ch === '"') {
+        inQ = true;
+        pos += 1;
+      } else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && pos + 1 < len && text[pos + 1] === '\n') {
+          pos += 2;
+        } else {
+          pos += 1;
+        }
+        line++;
+        break;
+      } else if (ch === ';') {
+        semicolons++;
+        pos += 1;
+      } else if (ch === ',') {
+        commas++;
+        pos += 1;
+      } else if (ch === '\t') {
+        tabs++;
+        pos += 1;
+      } else {
+        pos += 1;
+      }
+    }
+  }
+  
+  if (inQ) {
+    throw new Error(`Zeile ${headerStartLine}: Anführungszeichen nicht geschlossen`);
+  }
+  
+  // Determine delimiter
+  let delimiter: string;
+  if (semicolons >= commas && semicolons >= tabs) {
+    delimiter = ';';
+  } else if (commas >= tabs) {
+    delimiter = ',';
+  } else {
+    delimiter = '\t';
+  }
+  
+  // Pass 2: Parse header fields
+  pos = headerStart;
+  line = headerStartLine;
+  const headerFields = parseFields(delimiter, headerStartLine);
+  
+  // Deduplicate column names
+  const columns: string[] = [];
+  const seen: Record<string, number> = {};
+  for (const raw of headerFields) {
+    const name = raw.trim();
+    if (seen[name] === undefined) {
+      seen[name] = 1;
+      columns.push(name);
+    } else {
+      seen[name]++;
+      columns.push(`${name}_${seen[name]}`);
+    }
+  }
+  
+  const numCols = columns.length;
+  const results: Record<string, string>[] = [];
+  
+  // Parse data records
+  while (true) {
+    skipEmptyLines();
+    if (pos >= len) break;
+    
+    const recordStartLine = line;
+    const fields = parseFields(delimiter, recordStartLine);
+    
+    if (fields.length > numCols) {
+      throw new Error(`Zeile ${recordStartLine}: Zu viele Felder`);
+    }
+    
+    const record: Record<string, string> = {};
+    for (let i = 0; i < numCols; i++) {
+      record[columns[i]] = i < fields.length ? fields[i] : '';
+    }
+    results.push(record);
+  }
+  
+  return results;
+  
+  function parseFields(del: string, startLine: number): string[] {
+    const fields: string[] = [];
+    let field = '';
+    let inQ = false;
+    
+    while (pos < len) {
+      const ch = text[pos];
+      
+      if (inQ) {
+        if (ch === '"') {
+          if (pos + 1 < len && text[pos + 1] === '"') {
+            field += '"';
+            pos += 2;
+          } else {
+            inQ = false;
+            pos += 1;
+          }
+        } else if (ch === '\r' || ch === '\n') {
+          if (ch === '\r' && pos + 1 < len && text[pos + 1] === '\n') {
+            field += '\r\n';
+            pos += 2;
+          } else {
+            field += ch;
+            pos += 1;
+          }
+          line++;
+        } else {
+          field += ch;
+          pos += 1;
+        }
+      } else {
+        if (ch === '"') {
+          if (field === '') {
+            inQ = true;
+            pos += 1;
+          } else {
+            field += ch;
+            pos += 1;
+          }
+        } else if (ch === '\r' || ch === '\n') {
+          if (ch === '\r' && pos + 1 < len && text[pos + 1] === '\n') {
+            pos += 2;
+          } else {
+            pos += 1;
+          }
+          line++;
+          fields.push(field);
+          return fields;
+        } else if (ch === del) {
+          fields.push(field);
+          field = '';
+          pos += 1;
+        } else {
+          field += ch;
+          pos += 1;
+        }
+      }
+    }
+    
+    if (inQ) {
+      throw new Error(`Zeile ${startLine}: Anführungszeichen nicht geschlossen`);
+    }
+    fields.push(field);
+    return fields;
+  }
+}
+```
+
+Hmm wait, I need to reconsider something. The `line` variable is used both in the outer scope and in `parseFields`. Since `parseFields` is a closure, it modifies the outer `line` variable. This is fine for the second pass and data records. But for the first pass, I'm using a local `inQ` variable (not `inQ` from `parseFields`). Let me make sure the scoping is correct.
+
+Actually, looking at my code again, in the first pass I use local variables `inQ`, `semicolons`, `commas`, `tabs` which are in the outer function scope. The `parseFields` function also has its own `inQ` variable. Since JavaScript/TypeScript has function-level scoping, these are different variables. Wait, no - in my code, the first pass uses `inQ` which is declared with `let` in the outer function scope. And `parseFields` also has `let inQ = false;` inside it. These are different variables because `parseFields`'s `inQ` shadows the outer one. Good.
+
+But wait, `line` is shared. In `parseFields`, I modify `line` (the outer variable). This is intentional - I want the line counter to be updated as I parse. Good.
+
+Let me also think about performance. The `field += ch` approach is O(n²) in the worst case (many single-character appends). For large files, this could be slow. But since the spec doesn't mention performance requirements, I'll keep it simple.
+
+Actually, for a more efficient approach, I could use an array of characters and join at the end. But let's keep it simple for now.
+
+Let me also think about whether there are any issues with the `Record<string, number>` type for `seen`. In TypeScript, `Record<string, number>` is fine for erasable syntax. Good.
+
+One more thing: the spec says "Sein Meldung enthält `Zeile N`". I'm using the format `Zeile N: ...`. The message contains `Zeile N` as a substring. Good.
+
+Wait, I need to double-check: does the error message need to contain exactly `Zeile N` or just include it? The spec says "enthält `Zeile N`" which means "contains `Zeile N`". So any format that includes `Zeile N` is fine. My format `Zeile 3: Zu viele Felder` contains `Zeile 3`. Good.
+
+Now let me think about potential issues:
+
+1. What if `text` is `undefined` or `null`? The type signature says `text: string`, so we can assume it's a string. No need to handle null/undefined.
+
+2. What if the header has trailing whitespace? Like `a , b `? After trimming, columns are `a` and `b`. Values are not trimmed, so if a data row has `x , y `, the values are `x ` and ` y `. Wait, actually the values are the raw field content, which includes the spaces. The trimming is only for column names. Good.
+
+3. What about a data row with a leading/trailing delimiter? Like `;a;b`? This gives three fields: `''`, `'a'`, `'b'`. If the header has 3 columns, this is fine. If the header has 2 columns, this is "too many fields" error.
+
+4. What about an empty data row (just a line ending)? It's skipped by `skipEmptyLines`. But what about a row that's just a delimiter? Like `;`? This gives two empty fields. It's not an empty line (it has a character), so it's not skipped. It's parsed as a record with two empty fields.
+
+Wait, is a line containing just a delimiter considered "empty"? The spec says "Zeilen ganz ohne Zeichen werden übersprungen". A line with just `;` has one character, so it's not empty. It's parsed as a record. Good.
+
+5. What if the header is empty (no fields)? This can't happen because we skip empty lines. The header must have at least one character.
+
+Actually, can the header be just a line ending? No, because `skipEmptyLines` skips it. The header must start with a non-line-ending character.
+
+But what if the header is just a single delimiter character like `;`? Then `parseFields` gives two empty fields: `['', '']`. After trimming, both are `''`. Deduplication: `''` and `''_2`. Two columns. Data rows must have at most 2 fields.
+
+6. What if there are no data records? The result is `[]`. Good.
+
+Let me also think about the case where a data record has an unclosed quote. For example: `a\n"b\n`. 
+- Header: `a` (one column).
+- Data record starts at line 2. Field starts with `"`, enters quote mode. Then `\n` is inside quotes, so it's added to the field and `line` is incremented. Then EOF. `inQ` is true, so we throw `Zeile 2: Anführungszeichen nicht geschlossen`.
+
+Good.
+
+What about `a\n"b"`? 
+- Header: `a`.
+- Data record starts at line 2. Field starts with `"`, enters quote mode. `b` is inside quotes. `"` at the end: check next char - EOF. So it's the closing quote. `inQ = false`. Then EOF. We push the field `b`. One field. Result: `[{a: 'b'}]`.
+
+Good.
+
+What about `a\n"b`?
+- Header: `a`.
+- Data record starts at line 2. Field starts with `"`, enters quote mode. `b` is inside quotes. EOF. `inQ` is true. Throw `Zeile 2: Anführungszeichen nicht geschlossen`.
+
+Good.
+
+Let me also think about `\r\n` handling. If the text uses `\r\n` as line endings:
+- `skipLineEnding` checks for `\r\n` and advances by 2. Good.
+- Inside quotes, `\r\n` is preserved as `\r\n` in the field. Good.
+
+What about mixed line endings? Like `a\r\nb\nc`? 
+- Header: `a` (line 1). Line ending is `\r\n`, `line` becomes 2.
+- Data record: `b` (line 2). Line ending is `\n`, `line` becomes 3.
+- Data record: `c` (line 3). EOF. No line ending after `c`, so it's the last field.
+
+Result: `[{a: 'b'}, {a: 'c'}]`. Good.
+
+Now, let me reconsider the first pass for delimiter counting. I'm using a simple quote-tracking approach. But there's a potential issue: what if the header has a quoted field that contains a delimiter? Like `"a;b;c",d`? 
+
+First pass:
+- `"` → enter quotes.
+- `a` inside quotes.
+- `;` inside quotes (not counted).
+- `b` inside quotes.
+- `;` inside quotes (not counted).
+- `c` inside quotes.
+- `"` → check next: `,`. Not `"`. So closing quote. Exit quotes.
+- `,` → outside quotes, counted as comma.
+- `d` → outside quotes.
+- Line ending → end of header.
+
+Counts: 0 semicolons, 1 comma, 0 tabs. Delimiter is `,`. 
+
+Second pass with delimiter `,`:
+- `"` at start of field → enter quotes.
+- `a`, `;`, `b`, `;`, `c` → all inside quotes, added to field.
+- `"` → check next: `,`. Closing quote. Exit quotes.
+- `,` → delimiter. Push field `a;b;c`.
+- `d` → new field.
+- Line ending → push field `d`.
+
+Fields: `['a;b;c', 'd']`. Two columns. Good.
+
+Now, what about a tricky case: `a,"b,c",d`?
+First pass:
+- `a` outside quotes.
+- `,` → counted as comma.
+- `"` → enter quotes.
+- `b` inside quotes.
+- `,` inside quotes (not counted).
+- `c` inside quotes.
+- `"` → check next: `,`. Closing quote. Exit quotes.
+- `,` → counted as comma.
+- `d` outside quotes.
+- Line ending → end.
+
+Counts: 0 semicolons, 2 commas, 0 tabs. Delimiter is `,`. Good.
+
+What about `a;"b;c";d`?
+First pass:
+- `a` outside quotes.
+- `;` → counted as semicolon.
+- `"` → enter quotes.
+- `b` inside quotes.
+- `;` inside quotes (not counted).
+- `c` inside quotes.
+- `"` → check next: `;`. Closing quote. Exit quotes.
+- `;` → counted as semicolon.
+- `d` outside quotes.
+- Line ending → end.
+
+Counts: 2 semicolons, 0 commas, 0 tabs. Delimiter is `;`. Good.
+
+What about a tie? `a;b,c`?
+First pass:
+- `a` outside.
+- `;` → semicolons = 1.
+- `b` outside.
+- `,` → commas = 1.
+- `c` outside.
+- Line ending → end.
+
+Counts: 1 semicolon, 1 comma, 0 tabs. Tie between `;` and `,`. Priority: `;` > `,`. Delimiter is `;`. 
+
+Fields: `['a;b,c']` (one field, since `;` is the delimiter and `,` is not). Wait, that's wrong. The fields should be `['a', 'b,c']` if `;` is the delimiter. Let me re-check.
+
+With delimiter `;`:
+- `a` → field.
+- `;` → delimiter. Push `a`.
+- `b` → field.
+- `,` → not a delimiter (delimiter is `;`). Add to field.
+- `c` → add to field.
+- Line ending → push `b,c`.
+
+Fields: `['a', 'b,c']`. Two columns. Good.
+
+Now, what about `a,b;c`?
+First pass:
+- `a` outside.
+- `,` → commas = 1.
+- `b` outside.
+- `;` → semicolons = 1.
+- `c` outside.
+- Line ending → end.
+
+Counts: 1 semicolon, 1 comma, 0 tabs. Tie. Priority: `;` > `,`. Delimiter is `;`.
+
+Fields with `;`:
+- `a` → field.
+- `,` → not a delimiter. Add to field.
+- `b` → add to field.
+- `;` → delimiter. Push `a,b`.
+- `c` → field.
+- Line ending → push `c`.
+
+Fields: `['a,b', 'c']`. Two columns. Good.
+
+I think the logic is correct. Let me finalize the code.
+
+Actually, I want to double-check one more thing. The spec says "Bei Gleichstand gilt diese Reihenfolge" referring to `;`, `,`, Tabulator. So in a tie, `;` wins over `,`, and `,` wins over Tab. My code implements this:
+```
+if (semicolons >= commas && semicolons >= tabs) delimiter = ';'
+else if (commas >= tabs) delimiter = ','
+else delimiter = '\t'
+```
+
+Let me verify:
+- semicolons=2, commas=2, tabs=1: `semicolons >= commas` (2>=2 ✓) and `semicolons >= tabs` (2>=1 ✓) → `;`. Good.
+- semicolons=1, commas=2, tabs=1: `semicolons >= commas` (1>=2 ✗) → check `commas >= tabs` (2>=1 ✓) → `,`. Good.
+- semicolons=1, commas=1, tabs=1: `semicolons >= commas` (1>=1 ✓) and `semicolons >= tabs` (1>=1 ✓) → `;`. Good.
+- semicolons=0, commas=0, tabs=0: `semicolons >= commas` (0>=0 ✓) and `semicolons >= tabs` (0>=0 ✓) → `;`. Good (doesn't matter since no delimiters exist).
+- semicolons=0, commas=1, tabs=1: `semicolons >= commas` (0>=1 ✗) → `commas >= tabs` (1>=1 ✓) → `,`. Good.
+
+Great, the tie-breaking logic is correct.
+
+Now, let me think about one more edge case: what if the text has a BOM followed by empty lines? Like `\uFEFF\n\na\nb`? After BOM removal: `\n\na\nb`. `skipEmptyLines` skips the two `\n`s. Then `a` is the header. `b` is the data. Result: `[{a: 'b'}]`. Good.
+
+What if the text is just a BOM? `\uFEFF`. After BOM removal: `''`. `len` is 0, return `[]`. Good.
+
+Let me also think about whether `text.charCodeAt(0) === 0xFEFF` is the correct BOM check. The BOM is U+FEFF, which in UTF-8 is the byte sequence `EF BB BF`. When JavaScript reads a file as UTF-8, the BOM becomes the character U+FEFF at the beginning of the string. `charCodeAt(0) === 0xFEFF` checks for this. Good.
+
+But wait, what if the string is in UTF-16? In UTF-16, the BOM is U+FEFF (or U+FFFE for the reverse). JavaScript strings are always UTF-16 internally, so `charCodeAt(0) === 0xFEFF` is correct for the BOM.
+
+Actually, in Node.js, when you read a file, the encoding is usually UTF-8. The BOM (if present) is the three bytes `EF BB BF`, which decode to U+FEFF in the JavaScript string. So `charCodeAt(0) === 0xFEFF` is correct.
+
+OK, I think the code is solid. Let me write the final version.
+
+Wait, one more thing. I need to handle the case where a field starts with `"` but the `"` is immediately followed by a delimiter. Like `",abc`. 
+
+With delimiter `,`:
+- `"` at start of field → enter quotes.
+- `,` inside quotes → add to field.
+- `a` inside quotes → add to field.
+- `b` inside quotes → add to field.
+- `c` inside quotes → add to field.
+- Line ending or EOF. If EOF, `inQ` is true → error.
+
+If there's a closing `"`: `",abc"`:
+- `"` → enter quotes.
+- `,abc` → inside quotes.
+- `"` → check next: line ending or EOF. If line ending, it's the closing quote.
+- Field is `,abc`. Good.
+
+What about `""`? An empty quoted field.
+- `"` → enter quotes.
+- `"` → check next. If next is a delimiter or line ending, it's the closing quote. Field is `''`.
+- If next is another `"`, it's an escaped quote. Field is `'"'`.
+
+Good.
+
+Now, what about `"""abc"""`? 
+- `"` → enter quotes.
+- `"` → check next: `"`. It's an escaped quote. Field is `'"'`. Skip both.
+- `abc` → inside quotes. Field is `'"abc'`.
+- `"` → check next: `"`. Escaped quote. Field is `'"abc"'`. Skip both.
+- `"` → check next: delimiter or line ending. Closing quote. Exit quotes.
+
+Field is `'"abc"'`. Good.
+
+OK, I'm confident the code is correct. Let me write the final version.
+
+Actually, I realize I should also think about what happens when a data record has 0 fields. Can this happen? A line with just a line ending is skipped by `skipEmptyLines`. A line with at least one character will produce at least one field (possibly empty). So a data record always has at least one field. If the header has more than one column, the missing fields are filled with `''`.
+
+But what if the header has 0 columns? This can't happen because the header has at least one character (we skip empty lines), and even a single character produces at least one field.
+
+Wait, what if the header is just a delimiter? Like `;`. This produces two fields: `['', '']`. Two columns. Good.
+
+What if the header is `;;;`? Three delimiters, four fields: `['', '', '', '']`. Four columns, all empty after trimming. Deduplication: `''`, `''_2`, `''_3`, `''_4`. Good.
+
+OK, one more thing I want to verify. The spec says "Spaltennamen werden getrimmt, Werte nicht." Column names are trimmed, values are not. My code trims the header fields to get column names. Values are used as-is. Good.
+
+But what about the deduplication? If two column names are both `  name  ` (with spaces), after trimming they're both `name`. The second one becomes `name_2`. Good.
+
+What if a column name is empty after trimming? Like the header field is `   ` (spaces). After trimming, it's `''`. This is a valid column name (empty string). If there are two such fields, they become `''` and `''_2`. Good.
+
+Let me now finalize the code. I'll also make sure it compiles as TypeScript that can run directly in Node 26 (erasable types only).
+
+Checking for erasable syntax:
+- `export function parseCsv(text: string): Record<string, string>[]` - the type annotations are erasable. ✓
+- `Record<string, string>[]` - erasable. ✓
+- `Record<string, number>` - erasable. ✓
+- No `enum`, no `namespace`, no parameter properties. ✓
+- `const`, `let` are fine. ✓
+- Arrow functions, etc. are fine. ✓
+
+I think the code is ready. Let me write the final version.
+
+Actually, let me reconsider one thing. The spec says "Ohne Kopfzeile ist das Ergebnis `[]`." I interpret this as: if there's no header (i.e., the text is empty or contains only empty lines), the result is `[]`. My code handles this: after `skipEmptyLines`, if `pos >= len`, return `[]`. Good.
+
+But what if the text has content but it's all data (no header)? This can't happen per the spec - the first non-empty line is always the header.
+
+What if the text has a header but no data? The result is `[]` (empty array of records). My code handles this: the `while` loop for data records doesn't execute. Good.
+
+Hmm, actually I want to reconsider the error message format. The spec says "Seine Meldung enthält `Zeile N`". Let me make sure my error messages contain exactly this pattern.
+
+For unclosed quote: `Zeile ${startLine}: Anführungszeichen nicht geschlossen`
+For too many fields: `Zeile ${recordStartLine}: Zu viele Felder`
+
+Both contain `Zeile N` where N is a number. Good.
+
+Wait, I should also consider: what if the "too many fields" check triggers during the header parsing? No, the "too many fields" check is only for data records, not the header. The header can have any number of fields.
+
+Let me also think about: can a data record have fewer fields than the header? Yes, and the missing fields are filled with `''`. My code handles this with `i < fields.length ? fields[i] : ''`.
+
+What about a data record with exactly the right number of fields? No issue.
+
+What about a data record with more fields? Error. Good.
+
+One more edge case: what if the delimiter appears inside a quoted field in the header, and that's the only occurrence of that delimiter? Like `"a;b",c`. The `;` is inside quotes, so it's not counted. The `,` is outside quotes, so it's counted. Delimiter is `,`. Fields: `['a;b', 'c']`. Two columns. Good.
+
+What if the header is `"a;b;c",d,e`? The `;`s are inside quotes. The `,`s are outside. Two commas. Delimiter is `,`. Fields: `['a;b;c', 'd', 'e']`. Three columns. Good.
+
+OK, I'm confident. Let me write the final code.
+
+Actually, I just thought of another edge case. What if a data record has an unclosed quote that spans multiple lines? Like:
+```
+header
+"start of field
+that continues
+to the end
+```
+
+The record starts at line 2. The quote is opened at line 2 and never closed (EOF). Error: `Zeile 2: Anführungszeichen nicht geschlossen`. The `line` variable would be at 5 (the last line) when we hit EOF, but the error uses `startLine` which is 2. Good.
+
+One more thing: the spec says "Ein BOM am Anfang wird entfernt." BOM is removed from the beginning. What if there's a BOM in the middle of the text? It's not removed. My code only checks the first character. Good.
+
+Let me also think about: what if the text has a BOM and then immediately a quoted field? Like `\uFEFF"hello"`. After BOM removal: `"hello"`. The first character is `"`, so it's a quoted field. The field is `hello`. Good.
+
+OK, final code:
+
+```typescript
+export function parseCsv(text: string): Record<string, string>[] {
+  // Remove BOM
+  if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
+    text = text.slice(1);
+  }
+
+  const len = text.length;
+  let pos = 0;
+  let line = 1;
+
+  function skipLineEnding(): void {
+    if (text[pos] === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+      pos += 2;
+    } else {
+      pos += 1;
+    }
+    line++;
+  }
+
+  function skipEmptyLines(): void {
+    while (pos < len && (text[pos] === "\r" || text[pos] === "\n")) {
+      skipLineEnding();
+    }
+  }
+
+  // Find first non-empty line
+  skipEmptyLines();
+  if (pos >= len) return [];
+
+  // Pass 1: count delimiter candidates in header
+  const headerStart = pos;
+  const headerStartLine = line;
+  let semi = 0;
+  let comma = 0;
+  let tab = 0;
+  let inQ = false;
+
+  while (pos < len) {
+    const ch = text[pos];
+    if (inQ) {
+      if (ch === '"') {
+        if (pos + 1 < len && text[pos + 1] === '"') {
+          pos += 2;
+        } else {
+          inQ = false;
+          pos++;
+        }
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+          pos += 2;
+        } else {
+          pos++;
+        }
+        line++;
+      } else {
+        pos++;
+      }
+    } else {
+      if (ch === '"') {
+        inQ = true;
+        pos++;
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+          pos += 2;
+        } else {
+          pos++;
+        }
+        line++;
+        break;
+      } else if (ch === ";") {
+        semi++;
+        pos++;
+      } else if (ch === ",") {
+        comma++;
+        pos++;
+      } else if (ch === "\t") {
+        tab++;
+        pos++;
+      } else {
+        pos++;
+      }
+    }
+  }
+
+  if (inQ) {
+    throw new Error(`Zeile ${headerStartLine}: Anführungszeichen nicht geschlossen`);
+  }
+
+  // Determine delimiter
+  let del: string;
+  if (semi >= comma && semi >= tab) {
+    del = ";";
+  } else if (comma >= tab) {
+    del = ",";
+  } else {
+    del = "\t";
+  }
+
+  // Pass 2: parse header
+  pos = headerStart;
+  line = headerStartLine;
+  const headers = parseFields(del, headerStartLine);
+
+  // Deduplicate column names
+  const columns: string[] = [];
+  const counts: Record<string, number> = {};
+  for (const raw of headers) {
+    const name = raw.trim();
+    if (!(name in counts)) {
+      counts[name] = 1;
+      columns.push(name);
+    } else {
+      counts[name]++;
+      columns.push(`${name}_${counts[name]}`);
+    }
+  }
+
+  const nCols = columns.length;
+  const result: Record<string, string>[] = [];
+
+  // Parse data
+  while (true) {
+    skipEmptyLines();
+    if (pos >= len) break;
+    const startLine = line;
+    const fields = parseFields(del, startLine);
+    if (fields.length > nCols) {
+      throw new Error(`Zeile ${startLine}: Zu viele Felder`);
+    }
+    const row: Record<string, string> = {};
+    for (let i = 0; i < nCols; i++) {
+      row[columns[i]] = i < fields.length ? fields[i] : "";
+    }
+    result.push(row);
+  }
+
+  return result;
+
+  function parseFields(delimiter: string, startLine: number): string[] {
+    const fields: string[] = [];
+    let field = "";
+    let inQ = false;
+
+    while (pos < len) {
+      const ch = text[pos];
+      if (inQ) {
+        if (ch === '"') {
+          if (pos + 1 < len && text[pos + 1] === '"') {
+            field += '"';
+            pos += 2;
+          } else {
+            inQ = false;
+            pos++;
+          }
+        } else if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+            field += "\r\n";
+            pos += 2;
+          } else {
+            field += ch;
+            pos++;
+          }
+          line++;
+        } else {
+          field += ch;
+          pos++;
+        }
+      } else {
+        if (ch === '"') {
+          if (field === "") {
+            inQ = true;
+            pos++;
+          } else {
+            field += ch;
+            pos++;
+          }
+        } else if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+            pos += 2;
+          } else {
+            pos++;
+          }
+          line++;
+          fields.push(field);
+          return fields;
+        } else if (ch === delimiter) {
+          fields.push(field);
+          field = "";
+          pos++;
+        } else {
+          field += ch;
+          pos++;
+        }
+      }
+    }
+
+    if (inQ) {
+      throw new Error(`Zeile ${startLine}: Anführungszeichen nicht geschlossen`);
+    }
+    fields.push(field);
+    return fields;
+  }
+}
+```
+
+Wait, I just realized there might be an issue with the `in` operator check: `if (!(name in counts))`. The `in` operator checks for the presence of a property, including inherited ones. For a plain object created with `{}`, this should be fine. But to be safe, I could use `Object.prototype.hasOwnProperty.call(counts, name)` or `counts[name] === undefined`. Since I'm using `Record<string, number>` and the values are always positive integers, `counts[name] === undefined` is safe. Let me use that instead.
+
+Actually, `name` could be `"__proto__"` or `"constructor"` or `"toString"`, which are inherited properties. Using `in` would return true for these. Using `counts[name] === undefined` would be correct because we only set our own properties. But wait, if `name` is `"__proto__"`, then `counts[name]` might return the prototype object, which is not `undefined`. Hmm.
+
+To be safe, I'll use `Object.prototype.hasOwnProperty.call(counts, name)`:
+
+```typescript
+if (!Object.prototype.hasOwnProperty.call(counts, name)) {
+  counts[name] = 1;
+  columns.push(name);
+} else {
+  counts[name]++;
+  columns.push(`${name}_${counts[name]}`);
+}
+```
+
+Or I could use a `Map`:
+```typescript
+const counts = new Map<string, number>();
+if (!counts.has(name)) {
+  counts.set(name, 1);
+  columns.push(name);
+} else {
+  const next = counts.get(name)! + 1;
+  counts.set(name, next);
+  columns.push(`${name}_${next}`);
+}
+```
+
+Using `Map` is cleaner and avoids the prototype issue. But `Map` might not be considered "erasable type syntax"... actually, `Map` is a runtime construct, not a type. It's fine in Node.js. The `new Map<string, number>()` syntax uses a type parameter, which is erasable. Good.
+
+Actually, let me just use `Object.create(null)` to avoid prototype issues:
+
+```typescript
+const counts: Record<string, number> = Object.create(null);
+```
+
+But then TypeScript might complain about the type. Let me just use `Map`:
+
+```typescript
+const counts = new Map<string, number>();
+```
+
+This is clean and correct.
+
+Let me also reconsider the overall structure. I want to make sure the code is clean and efficient.
+
+One optimization: instead of `field += ch` (which creates a new string each time), I could use an array and join. But for simplicity, I'll keep the string concatenation. Node.js engines (V8) optimize string concatenation with ropes, so it's not as bad as it sounds.
+
+Actually, for very large fields, the string concatenation could be a problem. Let me use an array-based approach for building fields:
+
+```typescript
+let fieldParts: string[] = [];
+// ...
+fieldParts.push(ch);
+// ...
+field = fieldParts.join('');
+```
+
+But this complicates the code. Let me keep it simple with string concatenation for now.
+
+Actually, let me think about this differently. I can use a different approach: instead of building the field character by character, I can find the boundaries of the field and extract it from the original string.
+
+For unquoted fields, the field is a substring of the original text. For quoted fields, I need to process the content (unescaping `""` → `"`). So I can't simply extract a substring.
+
+But I can at least avoid character-by-character concatenation for unquoted fields:
+- When I'm not in quotes, I can find the next special character (delimiter, line ending, or `"`) and extract the substring in one go.
+- When I'm in quotes, I need to process character by character (to handle `""` escaping).
+
+This would improve performance for typical CSV files. But it complicates the code. Let me keep it simple for now.
+
+OK, let me finalize the code. I think it's correct and handles all the specified cases. Let me write the final version.
+
+Actually, wait. I want to double-check one more thing. The spec says "Hat eine Zeile zu viele Felder oder wird ein Anführungszeichen nicht geschlossen, wird ein Error geworfen." The error is thrown, and its message contains `Zeile N`. The `N` is the line where the record starts.
+
+For "too many fields", I check after parsing the complete record. The record starts at `startLine`. Good.
+
+For "unclosed quote", the error is thrown inside `parseFields` when we hit EOF with `inQ = true`. The `startLine` is passed to `parseFields` and used in the error message. Good.
+
+But what if the unclosed quote is in the header? I handle this in the first pass:
+```typescript
+if (inQ) {
+  throw new Error(`Zeile ${headerStartLine}: Anführungszeichen nicht geschlossen`);
+}
+```
+
+And in the second pass (if somehow the first pass didn't catch it, which shouldn't happen since both passes process the same text):
+```typescript
+if (inQ) {
+  throw new Error(`Zeile ${startLine}: Anführungszeichen nicht geschlossen`);
+}
+```
+
+Good.
+
+One more thought: what if the header is a quoted field that spans multiple lines? Like:
+```
+"name1
+name2"
+data1
+data2
+```
+
+First pass:
+- `"` → enter quotes.
+- `name1` inside quotes.
+- `\n` inside quotes → `line++`.
+- `name2` inside quotes.
+- `"` → check next: `\n`. Not `"`. Closing quote. Exit quotes.
+- `\n` → line ending outside quotes. `line++`. Break.
+
+Header is `name1\nname2` (one column). Delimiter: 0 of all three, so `;` (doesn't matter). 
+
+Second pass:
+- `"` → enter quotes.
+- `name1\nname2` inside quotes.
+- `"` → closing quote.
+- `\n` → end of record.
+- Field: `name1\nname2`.
+
+One column: `name1\nname2` (trimmed). Data rows: `data1`, `data2`. Result: `[{name1\nname2: 'data1'}, {name1\nname2: 'data2'}]`.
+
+Wait, the column name has a newline in it. After trimming, it's still `name1\nname2` (trim only removes leading/trailing whitespace, and `\n` is whitespace). Actually, `trim()` removes `\n` from the start and end. But the `\n` is in the middle, so it's not trimmed. The column name is `name1\nname2`. That's a valid (if unusual) column name.
+
+Hmm, but the spec says "Spaltennamen werden getrimmt". `trim()` removes leading and trailing whitespace, including `\n`. So `name1\nname2` would be trimmed to... well, the `\n` is in the middle, not at the start or end. So it stays. The column name is `name1\nname2`. OK, that's fine.
+
+Actually, wait. The header field is `name1\nname2` (the content of the quoted field). After `trim()`, it's still `name1\nname2` because the newline is in the middle. Good.
+
+Let me also think about: what if the header has a quoted field with trailing spaces? Like `"hello  "`. The field value is `hello  ` (with trailing spaces). After `trim()`, the column name is `hello`. The spaces are removed. Good.
+
+OK, I'm now truly confident. Let me write the final code.
+
+Hmm, actually one more edge case. What if a data row is just a single empty quoted field? Like `""`. 
+- `"` at start of field → enter quotes.
+- `"` → check next: line ending or EOF. If line ending, closing quote. Field is `''`.
+- Line ending → end of record.
+- One field: `''`.
+
+If the header has 1 column, this is a valid data row with one empty field. Result: `{col: ''}`. Good.
+
+What about `""""`? 
+- `"` → enter quotes.
+- `"` → check next: `"`. Escaped quote. Field is `'"'`. Skip both.
+- `"` → check next: `"` (if it's the 4th char). Escaped quote. Field is `'""'`. Skip both.
+- Now we've consumed all 4 characters. If the next is a line ending, we're still in quotes. Error: unclosed quote.
+
+Wait, that's wrong. Let me re-parse `""""`:
+- pos 0: `"`, field is empty → enter quotes. pos = 1.
+- pos 1: `"`, check pos+1 (pos 2): `"`. It's `""`, escaped quote. Field = `'"'`. pos = 3.
+- pos 3: `"`, check pos+1 (pos 4): out of bounds (or line ending). If out of bounds, it's the closing quote. `inQ = false`. pos = 4.
+- Now `pos >= len`, we exit the loop. `inQ` is false. Push field `'"'`.
+
+So `""""` is a single field with value `'"'` (a single double-quote character). Good.
+
+What about `"""""` (5 quotes)?
+- pos 0: `"` → enter quotes. pos = 1.
+- pos 1: `"`, next is `"` → escaped. Field = `'"'`. pos = 3.
+- pos 3: `"`, next is `"` → escaped. Field = `'""'`. pos = 5.
+- pos 5: `"` → next is out of bounds. Closing quote. `inQ = false`. pos = 6.
+- Push field `'""'`.
+
+So `"""""` is a single field with value `'""'` (two double-quote characters). Good.
+
+OK, I'm done thinking. Let me write the final code.
+
+Let me also reconsider: should I handle the case where `text` is not a string? The type signature says `text: string`, so TypeScript would prevent non-string inputs at compile time. At runtime, if someone passes a non-string, it would likely throw a TypeError. I don't need to handle this.
+
+Final code:
+
+```typescript
+export function parseCsv(text: string): Record<string, string>[] {
+  if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
+    text = text.slice(1);
+  }
+
+  const len = text.length;
+  let pos = 0;
+  let line = 1;
+
+  function skipLineEnding(): void {
+    if (text[pos] === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+      pos += 2;
+    } else {
+      pos++;
+    }
+    line++;
+  }
+
+  function skipEmptyLines(): void {
+    while (pos < len && (text[pos] === "\r" || text[pos] === "\n")) {
+      skipLineEnding();
+    }
+  }
+
+  skipEmptyLines();
+  if (pos >= len) return [];
+
+  // --- Pass 1: count delimiter candidates in the header ---
+  const headerStart = pos;
+  const headerStartLine = line;
+  let semi = 0;
+  let comma = 0;
+  let tab = 0;
+  let inQ = false;
+
+  while (pos < len) {
+    const ch = text[pos];
+    if (inQ) {
+      if (ch === '"') {
+        if (pos + 1 < len && text[pos + 1] === '"') {
+          pos += 2;
+        } else {
+          inQ = false;
+          pos++;
+        }
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+          pos += 2;
+        } else {
+          pos++;
+        }
+        line++;
+      } else {
+        pos++;
+      }
+    } else {
+      if (ch === '"') {
+        inQ = true;
+        pos++;
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+          pos += 2;
+        } else {
+          pos++;
+        }
+        line++;
+        break;
+      } else if (ch === ";") {
+        semi++;
+        pos++;
+      } else if (ch === ",") {
+        comma++;
+        pos++;
+      } else if (ch === "\t") {
+        tab++;
+        pos++;
+      } else {
+        pos++;
+      }
+    }
+  }
+
+  if (inQ) {
+    throw new Error(`Zeile ${headerStartLine}: Anführungszeichen nicht geschlossen`);
+  }
+
+  let del: string;
+  if (semi >= comma && semi >= tab) {
+    del = ";";
+  } else if (comma >= tab) {
+    del = ",";
+  } else {
+    del = "\t";
+  }
+
+  // --- Pass 2: parse header fields ---
+  pos = headerStart;
+  line = headerStartLine;
+  const headers = parseFields(del, headerStartLine);
+
+  const columns: string[] = [];
+  const counts = new Map<string, number>();
+  for (const raw of headers) {
+    const name = raw.trim();
+    const c = counts.get(name);
+    if (c === undefined) {
+      counts.set(name, 1);
+      columns.push(name);
+    } else {
+      const next = c + 1;
+      counts.set(name, next);
+      columns.push(`${name}_${next}`);
+    }
+  }
+
+  const nCols = columns.length;
+  const result: Record<string, string>[] = [];
+
+  // --- Parse data records ---
+  while (true) {
+    skipEmptyLines();
+    if (pos >= len) break;
+    const startLine = line;
+    const fields = parseFields(del, startLine);
+    if (fields.length > nCols) {
+      throw new Error(`Zeile ${startLine}: Zu viele Felder`);
+    }
+    const row: Record<string, string> = {};
+    for (let i = 0; i < nCols; i++) {
+      row[columns[i]] = i < fields.length ? fields[i] : "";
+    }
+    result.push(row);
+  }
+
+  return result;
+
+  function parseFields(delimiter: string, startLine: number): string[] {
+    const fields: string[] = [];
+    let field = "";
+    let q = false;
+
+    while (pos < len) {
+      const ch = text[pos];
+      if (q) {
+        if (ch === '"') {
+          if (pos + 1 < len && text[pos + 1] === '"') {
+            field += '"';
+            pos += 2;
+          } else {
+            q = false;
+            pos++;
+          }
+        } else if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+            field += "\r\n";
+            pos += 2;
+          } else {
+            field += ch;
+            pos++;
+          }
+          line++;
+        } else {
+          field += ch;
+          pos++;
+        }
+      } else {
+        if (ch === '"') {
+          if (field === "") {
+            q = true;
+            pos++;
+          } else {
+            field += ch;
+            pos++;
+          }
+        } else if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+            pos += 2;
+          } else {
+            pos++;
+          }
+          line++;
+          fields.push(field);
+          return fields;
+        } else if (ch === delimiter) {
+          fields.push(field);
+          field = "";
+          pos++;
+        } else {
+          field += ch;
+          pos++;
+        }
+      }
+    }
+
+    if (q) {
+      throw new Error(`Zeile ${startLine}: Anführungszeichen nicht geschlossen`);
+    }
+    fields.push(field);
+    return fields;
+  }
+}
+```
+
+This looks good. Let me review once more:
+
+1. BOM removal ✓
+2. Empty text → `[]` ✓
+3. Skip empty lines to find header ✓
+4. Count delimiters in header (outside quotes) ✓
+5. Determine delimiter with tie-breaking ✓
+6. Parse header fields ✓
+7. Deduplicate column names ✓
+8. Parse data records ✓
+9. Missing fields → `''` ✓
+10. Too many fields → error ✓
+11. Unclosed quote → error ✓
+12. Error message contains `Zeile N` ✓
+13. Line numbers count empty lines and line breaks in fields ✓
+14. Line endings: `\n`, `\r\n`, `\r` ✓
+15. Quoted fields can contain delimiters and newlines ✓
+16. `""` in quoted fields → `"` ✓
+17. `"` in unquoted fields → normal character ✓
+18. Column names trimmed, values not ✓
+19. Erasable TypeScript only ✓
+
+I think this is complete. Let me also verify the TypeScript erasability:
+- `export function parseCsv(text: string): Record<string, string>[]` → erasable ✓
+- `Record<string, string>[]` → erasable (type annotation) ✓
+- `Record<string, number>` → erasable ✓
+- `new Map<string, number>()` → erasable (type parameter on `new`) ✓
+- `string[]` → erasable ✓
+- No `enum`, `namespace`, parameter properties ✓
+- `const`, `let` are runtime constructs ✓
+- Arrow functions not used, but they would be erasable ✓
+
+Wait, actually `new Map<string, number>()` - the `<string, number>` part is a type argument, which is erasable in TypeScript 5.0+ (with `--erasableSyntaxOnly`). In Node 26, this should be fine.
+
+Actually, I'm not sure if `new Map<string, number>()` is erasable. The `<...>` after `new` is a type parameter for the constructor. In TypeScript's erasable syntax mode, this should be erasable because the type parameters are just type annotations. Let me double-check.
+
+In TypeScript 5.0+, `--erasableSyntaxOnly` disallows:
+- `enum`
+- `namespace`
+- Parameter properties (e.g., `constructor(public x: number)`)
+- Import assignments (`import x = require('...')`)
+
+Type annotations on variables, function parameters, return types, and type arguments are all erasable. So `new Map<string, number>()` is fine - the `<string, number>` is a type argument that gets erased.
+
+OK, I'm confident the code is correct and compliant.
+
+Let me also think about one more thing: the `parseFields` function is defined inside `parseCsv` and closes over `pos`, `line`, `text`, `len`. This is fine - it's a closure.
+
+One potential issue: after the second pass (parsing the header), `pos` and `line` are at the position after the header. Then we start parsing data records. The `skipEmptyLines` and `parseFields` functions continue from this position. This is correct.
+
+But wait, after the first pass, `pos` is at the position after the header's line ending. After resetting `pos = headerStart` and `line = headerStartLine` for the second pass, the second pass re-parses the header and advances `pos` and `line` to the same position as after the first pass. So after the second pass, `pos` and `line` are correct for continuing with data records. Good.
+
+Actually, I just want to make sure: does the second pass end at the same position as the first pass? The first pass scans the header and breaks at the line ending. The second pass (using `parseFields`) also processes the header and returns at the line ending. Both should end at the same position. Let me verify.
+
+First pass: scans until a line ending outside quotes. At that point, `pos` is at the character after the line ending (because `skipLineEnding` was called, which advances `pos`). Wait, no - in the first pass, when I encounter a line ending outside quotes, I do:
+```
+if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+  pos += 2;
+} else {
+  pos++;
+}
+line++;
+break;
+```
+
+So `pos` is at the character after the line ending. `line` is incremented.
+
+In the second pass (`parseFields`), when I encounter a line ending outside quotes:
+```
+if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+  pos += 2;
+} else {
+  pos++;
+}
+line++;
+fields.push(field);
+return fields;
+```
+
+Same advancement. So `pos` and `line` are at the same position after both passes. Good.
+
+But wait, there's a subtle difference. In the first pass, when I'm inside quotes and encounter a line ending, I do:
+```
+if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+  pos += 2;
+} else {
+  pos++;
+}
+line++;
+```
+
+In the second pass (`parseFields`), when I'm inside quotes and encounter a line ending:
+```
+if (ch === "\r" && pos + 1 < len && text[pos + 1] === "\n") {
+  field += "\r\n";
+  pos += 2;
+} else {
+  field += ch;
+  pos++;
+}
+line++;
+```
+
+The `pos` advancement is the same. The `line` increment is the same. The only difference is that the second pass adds the newline to the field. But for `pos` and `line`, they end up at the same position. Good.
+
+OK, I'm truly done now. Let me write the final output.
+
+Hmm, actually one more thing. I want to make sure the `parseFields` function handles the case where the header itself has an unclosed quote correctly. In the first pass, if we detect an unclosed quote, we throw. So the second pass is never reached. But just in case (for code safety), the `parseFields` function also checks for unclosed quotes and throws. Good.
+
+What about the case where the header is the last line of the file (no trailing newline)? 
+First pass: we scan until EOF. `inQ` should be false (otherwise we'd throw). We exit the loop. `pos >= len`.
+Second pass: same. `parseFields` reaches EOF, `q` is false, pushes the last field, returns.
+
+After the second pass, `pos >= len`. The data parsing loop calls `skipEmptyLines`, which does nothing (pos is at len). Then `pos >= len`, so we break. Result is `[]` (no data records). Good.
+
+What if the header is followed by a newline and then data?
+First pass: scan header, hit line ending, break. `pos` is after the line ending.
+Second pass: same.
+Data parsing: `skipEmptyLines` skips any empty lines. Then parse data records. Good.
+
+I'm now truly confident. Final code coming up.
+
+Wait, I realize there might be an issue with how I handle the case where a field starts with `"` but the `"` is not at the very start of the field. Let me think about this more carefully.
+
+Consider the input: `abc"def,ghi` with delimiter `,`.
+- `a`, `b`, `c` → field is `abc`.
+- `"` → field is `abc` (not empty), so `"` is a normal character. Field is `abc"`.
+- `d`, `e`, `f` → field is `abc"def`.
+- `,` → delimiter. Push `abc"def`.
+- `g`, `h`, `i` → field is `ghi`.
+- EOF → push `ghi`.
+
+Result: `['abc"def', 'ghi']`. This is correct per the spec: the field doesn't start with `"`, so `"` is a normal character.
+
+What about `"abc"def,ghi`?
+- `"` → field is empty, enter quotes.
+- `a`, `b`, `c` → inside quotes.
+- `"` → check next: `d`. Not `"`. Closing quote. Exit quotes.
+- `d`, `e`, `f` → outside quotes, field is not empty. Normal characters. Field is `abcdef`.
+- `,` → delimiter. Push `abcdef`.
+- `g`, `h`, `i` → field is `ghi`.
+- EOF → push `ghi`.
+
+Result: `['abcdef', 'ghi']`. The `"` after `c` closes the quoted section, and `def` is appended as unquoted content. This is a reasonable interpretation.
+
+What about `"abc""def",ghi`?
+- `"` → enter quotes.
+- `a`, `b`, `c` → inside quotes.
+- `"` → check next: `"`. Escaped quote. Field is `"`. Skip both.
+- `d`, `e`, `f` → inside quotes. Field is `"def`.
+- `"` → check next: `,`. Not `"`. Closing quote. Exit quotes.
+- `,` → delimiter. Push `"def`.
+
+Wait, the field should be `"def`? Let me re-trace:
+- `"` at pos 0: enter quotes. Field is `''`.
+- `a` at pos 1: inside quotes. Field is `'a'`.
+- `b` at pos 2: inside quotes. Field is `'ab'`.
+- `c` at pos 3: inside quotes. Field is `'abc'`.
+- `"` at pos 4: check pos 5: `"`. Escaped quote. Field is `'abc"'`. pos = 6.
+- `d` at pos 6: inside quotes. Field is `'abc"d'`.
+- `e` at pos 7: inside quotes. Field is `'abc"de'`.
+- `f` at pos 8: inside quotes. Field is `'abc"def'`.
+- `"` at pos 9: check pos 10: `,`. Not `"`. Closing quote. Exit quotes. pos = 10.
+- `,` at pos 10: delimiter. Push `'abc"def'`.
+
+Result: `['abc"def', 'ghi']`. The `""` inside the quoted field is unescaped to `"`, giving `abc"def`. This is correct!
+
+Great, the escaping works correctly.
+
+OK, truly final code now. Let me also add a small optimization: instead of checking `pos + 1 < len` every time, I can pad the text with a sentinel character. But this complicates the code. I'll keep the bounds checks.
+
+Actually, for the `pos + 1 < len` check, I can simplify by checking `text[pos + 1] === '\n'` without the bounds check, because accessing an out-of-bounds index in a string returns `undefined`, which is not `'\n'`. So `text[pos + 1] === '\n'` is safe even when `pos + 1 >= len`. Let me use this simplification.
+
+Wait, actually in JavaScript/TypeScript, `text[pos + 1]` when `pos + 1 >= len` returns `undefined` (or `''` in some older specs). In modern JS, string indexing returns `undefined` for out-of-bounds. So `text[pos + 1] === '\n'` is `false` when out of bounds. This is safe.
+
+Similarly, `text[pos + 1] === '"'` is `false` when out of bounds. Safe.
+
+Let me use this simplification:
+
+```typescript
+if (text[pos] === "\r" && text[pos + 1] === "\n") {
+  pos += 2;
+} else {
+  pos++;
+}
+```
+
+This is simpler and equivalent. Good.
+
+Similarly for the quote check:
+```typescript
+if (text[pos + 1] === '"') {
+  // escaped quote
+  pos += 2;
+} else {
+  // closing quote
+  pos++;
+}
+```
+
+This is safe because if `pos + 1 >= len`, `text[pos + 1]` is `undefined`, which is not `'"'`. So we treat it as a closing quote. But wait, if we're at the last character and it's `"`, and `pos + 1 >= len`, then `text[pos + 1]` is `undefined` ≠ `'"'`, so we treat it as a closing quote and advance by 1. Then `pos >= len`, and we exit the loop. `q` is `false`, so no error. The field is properly closed. Good.
+
+But what if the input is `"abc` (unclosed quote at EOF)?
+- `"` at pos 0: enter quotes. pos = 1.
+- `a`, `b`, `c` at pos 1-3: inside quotes.
+- pos = 4 >= len = 4. Exit loop.
+- `q` is `true`. Throw error.
+
+Good.
+
+What if the input is `"` (single quote at EOF)?
+- `"` at pos 0: enter quotes. pos = 1.
+- pos = 1 >= len = 1. Exit loop.
+- `q` is `true`. Throw error.
+
+Good.
+
+What if the input is `""`?
+- `"` at pos 0: enter quotes. pos = 1.
+- `"` at pos 1: check pos+1 (pos 2 >= len = 2). `text[2]` is `undefined` ≠ `'"'`. Closing quote. `q = false`. pos = 2.
+- pos = 2 >= len = 2. Exit loop.
+- `q` is `false`. Push field `''`.
+
+Good. Empty quoted field.
+
+OK, I'm using the simplified bounds check. Let me finalize.
+
+Actually, I realize there's one more thing to consider. When I check `text[pos + 1] === '"'` inside the `inQ` branch, and `pos + 1` is out of bounds, `text[pos + 1]` is `undefined`. This is not `'"'`, so we treat it as a closing quote. This is correct.
+
+But what about the first pass? In the first pass, when inside quotes and we see `"`:
+```
+if (pos + 1 < len && text[pos + 1] === '"') {
+  pos += 2;
+} else {
+  inQ = false;
+  pos++;
+}
+```
+
+With the simplification:
+```
+if (text[pos + 1] === '"') {
+  pos += 2;
+} else {
+  inQ = false;
+  pos++;
+}
+```
+
+If `pos + 1 >= len`, `text[pos + 1]` is `undefined` ≠ `'"'`, so we go to the `else` branch. `inQ = false`, `pos++`. Then `pos >= len`, loop exits. Since `inQ` is false, no error. This is the same as before. Good.
+
+Let me use the simplified version throughout.
+
+Final final code:
+
+```typescript
+export function parseCsv(text: string): Record<string, string>[] {
+  if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
+    text = text.slice(1);
+  }
+
+  const len = text.length;
+  let pos = 0;
+  let line = 1;
+
+  function skipLineEnding(): void {
+    if (text[pos] === "\r" && text[pos + 1] === "\n") {
+      pos += 2;
+    } else {
+      pos++;
+    }
+    line++;
+  }
+
+  function skipEmptyLines(): void {
+    while (pos < len && (text[pos] === "\r" || text[pos] === "\n")) {
+      skipLineEnding();
+    }
+  }
+
+  skipEmptyLines();
+  if (pos >= len) return [];
+
+  // Pass 1: count delimiter candidates in header
+  const headerStart = pos;
+  const headerStartLine = line;
+  let semi = 0;
+  let comma = 0;
+  let tab = 0;
+  let inQ = false;
+
+  while (pos < len) {
+    const ch = text[pos];
+    if (inQ) {
+      if (ch === '"') {
+        if (text[pos + 1] === '"') {
+          pos += 2;
+        } else {
+          inQ = false;
+          pos++;
+        }
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && text[pos + 1] === "\n") {
+          pos += 2;
+        } else {
+          pos++;
+        }
+        line++;
+      } else {
+        pos++;
+      }
+    } else {
+      if (ch === '"') {
+        inQ = true;
+        pos++;
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && text[pos + 1] === "\n") {
+          pos += 2;
+        } else {
+          pos++;
+        }
+        line++;
+        break;
+      } else if (ch === ";") {
+        semi++;
+        pos++;
+      } else if (ch === ",") {
+        comma++;
+        pos++;
+      } else if (ch === "\t") {
+        tab++;
+        pos++;
+      } else {
+        pos++;
+      }
+    }
+  }
+
+  if (inQ) {
+    throw new Error(`Zeile ${headerStartLine}: Anführungszeichen nicht geschlossen`);
+  }
+
+  let del: string;
+  if (semi >= comma && semi >= tab) {
+    del = ";";
+  } else if (comma >= tab) {
+    del = ",";
+  } else {
+    del = "\t";
+  }
+
+  // Pass 2: parse header fields
+  pos = headerStart;
+  line = headerStartLine;
+  const headers = parseFields(del, headerStartLine);
+
+  // Deduplicate column names
+  const columns: string[] = [];
+  const counts = new Map<string, number>();
+  for (const raw of headers) {
+    const name = raw.trim();
+    const c = counts.get(name);
+    if (c === undefined) {
+      counts.set(name, 1);
+      columns.push(name);
+    } else {
+      const next = c + 1;
+      counts.set(name, next);
+      columns.push(`${name}_${next}`);
+    }
+  }
+
+  const nCols = columns.length;
+  const result: Record<string, string>[] = [];
+
+  while (true) {
+    skipEmptyLines();
+    if (pos >= len) break;
+    const startLine = line;
+    const fields = parseFields(del, startLine);
+    if (fields.length > nCols) {
+      throw new Error(`Zeile ${startLine}: Zu viele Felder`);
+    }
+    const row: Record<string, string> = {};
+    for (let i = 0; i < nCols; i++) {
+      row[columns[i]] = i < fields.length ? fields[i] : "";
+    }
+    result.push(row);
+  }
+
+  return result;
+
+  function parseFields(delimiter: string, startLine: number): string[] {
+    const fields: string[] = [];
+    let field = "";
+    let q = false;
+
+    while (pos < len) {
+      const ch = text[pos];
+      if (q) {
+        if (ch === '"') {
+          if (text[pos + 1] === '"') {
+            field += '"';
+            pos += 2;
+          } else {
+            q = false;
+            pos++;
+          }
+        } else if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && text[pos + 1] === "\n") {
+            field += "\r\n";
+            pos += 2;
+          } else {
+            field += ch;
+            pos++;
+          }
+          line++;
+        } else {
+          field += ch;
+          pos++;
+        }
+      } else {
+        if (ch === '"') {
+          if (field === "") {
+            q = true;
+            pos++;
+          } else {
+            field += ch;
+            pos++;
+          }
+        } else if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && text[pos + 1] === "\n") {
+            pos += 2;
+          } else {
+            pos++;
+          }
+          line++;
+          fields.push(field);
+          return fields;
+        } else if (ch === delimiter) {
+          fields.push(field);
+          field = "";
+          pos++;
+        } else {
+          field += ch;
+          pos++;
+        }
+      }
+    }
+
+    if (q) {
+      throw new Error(`Zeile ${startLine}: Anführungszeichen nicht geschlossen`);
+    }
+    fields.push(field);
+    return fields;
+  }
+}
+```
+
+This looks good. Let me do one final review of the requirements:
+
+1. ✅ `parseCsv(text: string): Record<string, string>[]`
+2. ✅ First non-empty line is the header. Column names trimmed, values not.
+3. ✅ Delimiter is the most frequent from `;`, `,`, `\t` outside quotes in header. Tie: `;` > `,` > `\t`.
+4. ✅ Quoted fields can contain delimiters and newlines. `""` → `"`. Newlines preserved. `"` in unquoted fields is normal.
+5. ✅ Line endings: `\n`, `\r\n`, `\r`. Empty lines skipped. BOM removed.
+6. ✅ Duplicate column names get `_2`, `_3` suffixes.
+7. ✅ Missing fields at end → `''`.
+8. ✅ Too many fields or unclosed quote → `Error` with `Zeile N`.
+9. ✅ No header → `[]`.
+10. ✅ Erasable TypeScript only.
+
+I'm satisfied with this implementation. Let me output it.

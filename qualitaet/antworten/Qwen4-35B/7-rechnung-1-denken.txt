@@ -1,0 +1,251 @@
+We need to implement exact decimal arithmetic for menge with at most 3 decimals. Compute menge * einzelpreisCent exactly. Use scaling: menge has 3 decimals → multiply by 1000 to get integer. Parse menge string to avoid float errors. Best: convert to string and parse.
+
+Approach: use BigInt. Convert menge to exact rational. menge may be given as number like 1.005, which in double is 1.00499999999999989... So converting via String(1.005) = "1.005". Use that. But quantity might be passed as number; String conversion gives shortest repr which is intended decimal. Use a helper that takes value, uses toLocaleString? Simplest: `String(menge)` then split on '.', take up to 3 decimals... but what if more than 3? Spec says at most three. Also could be in exponential form like 1e-7? unlikely; handle 'e' via manual? Let's handle by using string, if it contains 'e', fall back... keep simple but robust: normalize.
+
+Implement decimalToScaled(menge, 3): 
+```
+function scaleZuInteiro(...)
+```
+Let's write:
+
+```ts
+function mengeZuTausendstel(menge: number): bigint {
+  const s = typeof menge === 'number' ? String(menge) : String(menge);
+  ...
+}
+```
+
+Handle exponential: if includes 'e' or 'E', we can expand. I'll write a small parser handling sign, digits, optional '.', and optional exponent.
+
+Then summe = einzelpreis * tausendstel / 1000 rounded half up: numerator = BigInt(einzelpreisCent) * tausendstel; denom = 1000n; result = (2*num + denom) / (2*denom) floor for nonneg. With BigInt, division truncates toward zero; nonnegative so fine: (2n*num + 1000n)/(2000n).
+
+Discount distribution: proportional allocation of rabattCent over summeCent total. Each position gets floor(rabatt * summe / total) (integer division), remainder = rabatt*summe - assigned... "Jede Position erhält zuerst den abgerundedten Anteil" = floor of exact share. Then leftover cents distributed one each to positions with largest "abgerundeter Rest" — the fractional remainder of the exact share. Largest remainder, tie → earlier position.
+
+Compute exact share as rational: rabatt * summe_i / total. floor part q_i, remainder r_i = rabatt*summe_i - q_i*total (as numerator over total). Largest r_i / total → largest r_i. Use BigInt sorting with index.
+
+Leftover = rabatt - sum(q_i), distributed to top-leftover positions by r_i descending.
+
+Then netto after discount per position = summeCent - rabattCent per position.
+
+Taxes: group by steuersatz, sum netto, tax = round(netto * satz / 100) half up.
+
+nettoCent = sum of position nettos. bruttoCent = netto + sum taxes.
+
+Validation: rabattCent must be integer number (Number.isInteger), non-negative, <= total summe. Throw RangeError. Note rabattCent might be non-integer like 1.5 → RangeError. Also NaN? Number.isInteger(NaN) false → RangeError. Fine.
+
+Also validate? Not required for positions. Keep.
+
+Order of steuern rows: ascending satz.
+
+Steuersatz is integer percent ≥ 0.
+
+Let's write code.
+
+Sorting with remainder: create array of {index, rest} then sort by rest desc, index asc. Only for positions with q_i computed; leftover might exceed number of positions? No: leftover < count of positions with summe>0... Actually leftover = sum of remainders / total, each r_i < total, sum r_i < n*total → leftover < n. But positions with summe 0 get q=0 and r=0; they could receive a cent? Hmm if summe_i = 0, share is 0, remainder 0. If leftover > number of positions with r_i>0? Impossible since leftover*n... Let's just give to all positions by sorting including zeros — leftover ≤ count of positions where r_i > 0? Since leftover < count positions with summe>0 (as sum r_i/total < count of nonzero ones... roughly). Sorting all positions and giving first `leftover` is fine; zeros would only get if leftover huge, which can't happen. Fine.
+
+Exponential notation handling: write parser.
+
+```ts
+function parseDezimal zu tausendstel:
+function tausendstelVon(menge: number): bigint {
+  let s = String(menge);
+  let exp = 0;
+  const eIdx = s.search(/[eE]/);
+  if (eIdx >= 0) {
+    exp = Number(s.slice(eIdx+1));
+    s = s.slice(0, eIdx);
+  }
+  const neg = s.startsWith('-');
+  if (neg || s.startsWith('+')) s = s.slice(1);
+  const dot = s.indexOf('.');
+  let intPart = dot < 0 ? s : s.slice(0, dot);
+  let frac = dot < 0 ? '' : s.slice(dot+1);
+  if (intPart === '') intPart = '0';
+  // value = intPart.frac * 10^exp; we want *1000
+  const totalExp = exp + 3;
+  const digits = intPart + frac;
+  // decimal point after intPart.length + exp digits
+  const pointPos = intPart.length + exp; // number of digits before point
+  let sign = 1n;
+  if (pointPos <= 0) {
+    // value < 1 ; prepend zeros
+    const zeros = '0'.repeat(-pointPos) ;
+    const full = '0.' + zeros + digits; // hmm need care
+  }
+```
+Simpler: shift into integer: if pointPos >= digits.length, append zeros; else split. Let's do:
+
+```
+let num: string;
+if (pointPos <= 0) {
+  num = '0' + '0'.repeat(-pointPos) + digits;
+} else if (pointPos >= digits.length) {
+  num = digits + '0'.repeat(pointPos - digits.length);
+} else {
+  num = digits.slice(0, pointPos) + '.' + digits.slice(pointPos);
+}
+```
+Then round num to 3 decimals (truncate/round?). Since menge has at most 3 decimals, num has at most 3 decimals exactly (after exp shift). But guard: if there's a fractional part beyond 3, we should... spec guarantees not. I'll round half-up anyway to be safe? Actually truncation could silently alter. Just handle: split, pad/truncate frac to 3 with rounding half-up if longer. Let's do a helper.
+
+Then BigInt(num integer part) and frac.
+
+Let me write final code with helper `kommageteilt` functions.
+
+Code:
+
+```ts
+export type Position = { name: string; menge: number; einzelpreisCent: number; steuersatz: number };
+
+export function berechneRechnung(positionen: Position[], rabattCent: number): {...} {
+  if (typeof rabattCent !== 'number' || !Number.isInteger(rabattCent)) throw new RangeError(...);
+  if (rabattCent < 0) throw new RangeError;
+  const summen: bigint[] = positionen.map(p => summCent(p));
+  const total = summen.reduce((a,b)=>a+b,0n);
+  if (rabattCent > Number(total)) ... compare: BigInt(rabattCent) > total → RangeError.
+```
+Careful: rabattCent integer safe? Assume.
+
+Write helper summCent(p: Position): bigint { const tausendstel = tausendstelVon(p.menge); const zähler = BigInt(p.einzelpreisCent) * tausendstel; return (zähler * 2n + 1000n) / 2000n; }
+
+Careful with BigInt(einzelpreisCent) when einzelpreisCent integer number - fine.
+
+Allocation:
+```
+const rabatt = BigInt(rabattCent);
+constante: q: (total>0) ? (rabatt * s) / total : 0n
+rest: rabatt*s - q*total  (when total>0 else 0)
+```
+If total === 0 and rabatt === 0 then all zeros. If total===0 and rabatt>0 → rabatt > total → RangeError. Good.
+
+Then leftover = rabatt - sum(q). Sort indices by rest desc, index asc; add 1 to first leftover.
+
+Output types: numbers. Converting BigInt to number: Number(x).
+
+Tax: steuer = round(netto * satz / 100) half-up: (netto*satz*2 + 100)/(200) integer division with positive values.
+
+Steuer grouping order of first appearance then sort ascending.
+
+Write final code.
+
+Also validate menge within range? Not needed.
+
+Let me write the file.
+
+```ts
+export type Position = {
+  name: string;
+  menge: number;
+  einzelpreisCent: number;
+  steuersatz: number;
+};
+
+export type Rechnungsposition = { name: string; summeCent: number; rabattCent: number };
+export type Steuerzeile = { satz: number; nettoCent: number; steuerCent: number };
+export type Rechnung = {
+  positionen: Rechnungsposition[];
+  steuern: Steuerzeile[];
+  nettoCent: number;
+  bruttoCent: number;
+};
+
+const ZEHNER_VIEL = 1000n; // menge-Skalierung
+
+function tausendstel(menge: number): bigint { ... }
+```
+
+Then kaufmannaische Rundung helper: `function rundeHalbAuf(zähler: bigint, nenner: bigint): bigint { return (zähler * 2n + nenner) / (nenner * 2n); }` check: z/N round half up = floor(z/N + 1/2) = floor((2z+N)/(2N)). For BigInt division truncation toward zero, with nonneg z,N fine.
+
+Now the decimal parse.
+
+Write:
+
+```ts
+function tausendstelVon(menge: number): bigint {
+  let s = String(menge);
+  let exponent = 0;
+  const e = s.search(/[eE]/);
+  if (e !== -1) {
+    exponent = Number(s.slice(e + 1));
+    s = s.slice(0, e);
+    if (!Number.isFinite(exponent)) throw new RangeError(...)
+  }
+  if (s.startsWith('-') || s.startsWith('+')) s = s.slice(1);
+  const punkt = s.indexOf('.');
+  const ganzzahl = punkt === -1 ? s : s.slice(0, punkt);
+  const bruch = punkt === -1 ? '' : s.slice(punkt + 1);
+  // Stelle sicher, dass beide Teile Ziffern enthalten
+  const ziffern = (ganzzahl === '' ? '0' : ganzzahl) + (bruch === '' ? '0' : bruch);
+  const stelle = ganzzahl.length + exponent; // Position des Kommas
+  let skaliert: string;
+  if (stelle <= 0) {
+    skaliert = '0' + '0'.repeat(-stelle) + ziffern;
+  } else if (stelle >= ziffern.length) {
+    skaliert = ziffern + '0'.repeat(stelle - ziffern.length);
+  } else {
+    skaliert = ziffern.slice(0, stelle) + '.' + ziffern.slice(stelle);
+  }
+  // Auf Tausendstel runden (kaufmännisch), Mehrprecisions-Guards
+  ...
+}
+```
+Wait: ziffern when bruch=='' set to '0' would break `ziffern.length` logic for the integer case: e.g. "5" → ganzzahl "5", bruch "" → ziffern "50"?? That's wrong. Let's keep ziffern = ganzzahl + bruch where bruch may be empty; but need at least ganzzahl digits. Use:
+
+```
+const ganzzahlTeile = ganzzahl === '' ? '0' : ganzzahl;
+const stelle = ganzzahlTeile.length + exponent;
+const ziffern = ganzzahlTeile + bruch;
+```
+Hmm if ganzzahl = "" (like ".5"), then ganzzahlTeile = "0" but actual point position should be 0 not 1. Use raw ganzzahl.length for stelle, and pad ziffern. Let's compute:
+```
+const intLen = ganzzahl.length; // kann 0 sein
+const intPart = ganzzahl === '' ? '0' : ganzzahl;
+const stelle = intLen + exponent;
+const ziffern = intPart + bruch; // length intPart.length + bruch.length
+```
+For ".5": intLen=0, intPart="0", stelle=0, ziffern="05". Then skaliert: stelle<=0 → '0' + '0'.repeat(0) + "05" = "005" → integer 005? but we then need to know decimal positions. Hmm we need to interpret "005" as 0.05? Let's re-derive: value = intPart.frac * 10^exponent, times 1000. Equivalent: pointPos = intLen + exponent (digits before decimal point). With ".5", intLen=0, exponent 0 → pointPos=0, digits "05" → value scaled by 1000: shift point right by 3: pointPos becomes 3 → digits "05" with point after 3 digits → need digits padded: "05" then point at 3 → 05| → wait.
+
+Let me redo cleanly: value * 1000 = intPart.frac * 10^(exponent+3). Point after `intLen + exponent + 3` digits from left of `ziffern`. So:
+
+```
+const pointPos = intLen + exponent + 3;
+if (pointPos >= ziffern.length) skaliert = ziffern + '0'.repeat(pointPos - ziffern.length);
+else skaliert = ziffern.slice(0, pointPos) + '.' + ziffern.slice(pointPos);
+```
+Check ".5": intLen 0, ziffern "05", pointPos = 3, ziffern.length=2 → "05" + "0" = "050" → 50 tausendstel = 0.050 ✓.
+Check "1.005": intLen 1, bruch "005", ziffern "1005", pointPos = 1+0+3 = 4 → equals length → "1005" → 1005 ✓.
+Check "2": pointPos=1+0+3=4, ziffern "2" → "2"+"000" = 2000 ✓.
+Check "0.1": intLen 1 ("0"), bruch "1", ziffern "01", pointPos=4, length 2 → "01"+"00" = "0100" = 100 ✓.
+
+Then handle extra fraction digits (round half-up to 3): split at '.', if frac length > 3, round using remaining. Since spec guarantees ≤3, but handle anyway. I'll implement rounding: if fracLen > 3, take first 3 and check 4th digit ≥5 → add 1 to integer. Simple.
+
+Then BigInt(skaliert) — need no leading zeros issue: BigInt("0050") fine. Also handle empty? ziffern at least 1 digit.
+
+Also note: what about menge negative? Not needed.
+
+Now write full code with German comments. Also validation of rabattCent vs total: `BigInt(rabattCent) > total` → RangeError. rabattCent may be huge non-safe integer? Use Number.isInteger then BigInt works for integers exactly representable.
+
+Final answer single code block.
+
+Sorting stability: build array of indices, sort with comparator (rest desc, index asc) — use explicit comparator to avoid stability assumptions.
+
+Output number conversion: Number(bigint).
+
+Let me write.
+
+```ts
+function rundeHalbAuf(zahler: bigint, nenner: bigint): bigint {
+  if (nenner < 0n) { zahler = -zahler; nenner = -nenner; }
+  return (zahler * 2n + nenner) / (nenner * 2n);
+}
+```
+Hmm the sign handling then formula with negative zahler: floor semantics of BigInt division truncates, not floor. For nonnegative netto and satz, fine. Keep simple, assume non-negative.
+
+Write positions output summeCent as Number.
+
+Now compose.
+
+Edge: rabattCent = 0 and total = 0 → all fine.
+
+Steuer grouping: use Map<number, bigint>.
+
+Let me finalize the code text.

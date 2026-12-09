@@ -1,0 +1,36 @@
+{"engine": "Ollama-27B", "aufgabe": "1-termine", "runde": 1, "ok": 10, "von": 10, "tokens": 6734, "sekunden": 217, "stopp": "end_turn", "fehler": ""}
+{"engine": "Ollama-27B", "aufgabe": "2-zeitzonen", "runde": 1, "ok": 0, "von": 10, "tokens": 16000, "sekunden": 525, "stopp": "max_tokens", "fehler": "Die Antwort enthielt keinen vollständigen Codeblock."}
+{"engine": "Ollama-27B", "aufgabe": "3-cache-bugfix", "runde": 1, "ok": 12, "von": 12, "tokens": 16000, "sekunden": 532, "stopp": "max_tokens", "fehler": ""}
+{"engine": "Ollama-27B", "aufgabe": "4-wiederholen", "runde": 1, "ok": 12, "von": 12, "tokens": 8012, "sekunden": 269, "stopp": "end_turn", "fehler": ""}
+{"engine": "Ollama-27B", "aufgabe": "5-csv", "runde": 1, "ok": 0, "von": 12, "tokens": 16000, "sekunden": 592, "stopp": "max_tokens", "fehler": "Die Antwort enthielt keinen vollständigen Codeblock."}
+{"engine": "Ollama-27B", "aufgabe": "6-sql", "runde": 1, "ok": 7, "von": 7, "tokens": 3533, "sekunden": 115, "stopp": "end_turn", "fehler": ""}
+{"engine": "Ollama-27B", "aufgabe": "7-rechnung", "runde": 1, "ok": 11, "von": 11, "tokens": 10683, "sekunden": 326, "stopp": "end_turn", "fehler": ""}
+{"engine": "Ollama-27B", "aufgabe": "8-formel", "runde": 1, "ok": 0, "von": 12, "tokens": 16000, "sekunden": 530, "stopp": "max_tokens", "fehler": "Die Antwort enthielt keinen vollständigen Codeblock."}
+{"engine": "Strata-FlashNext", "aufgabe": "1-termine", "runde": 1, "ok": 10, "von": 10, "tokens": 6858, "sekunden": 1145, "stopp": "end_turn", "fehler": ""}
+{"engine": "Strata-FlashNext", "aufgabe": "2-zeitzonen", "runde": 1, "ok": 10, "von": 10, "tokens": 13153, "sekunden": 2300, "stopp": "end_turn", "fehler": ""}
+{"engine": "Strata-FlashNext", "aufgabe": "3-cache-bugfix", "runde": 1, "ok": 12, "von": 12, "tokens": 6512, "sekunden": 1135, "stopp": "end_turn", "fehler": ""}
+{"engine": "Strata-FlashNext", "aufgabe": "4-wiederholen", "runde": 1, "ok": 12, "von": 12, "tokens": 5406, "sekunden": 929, "stopp": "end_turn", "fehler": ""}
+{"engine": "Strata-FlashNext", "aufgabe": "5-csv", "runde": 1, "ok": 10, "von": 12, "tokens": 14142, "sekunden": 2449, "stopp": "end_turn", "fehler": "FAIL zu viele Felder mit Zeilennummer: falscher Fehler: Error: Zeile 4\nFAIL offenes Anfuehrungszeichen mit Zeilennummer: falscher Fehler: Error: Zeile 2"}
+{"engine": "Strata-FlashNext", "aufgabe": "5-csv", "runde": 2, "ok": 12, "von": 12, "tokens": 7357, "sekunden": 1391, "stopp": "end_turn", "fehler": ""}
+{"engine": "Strata-FlashNext", "aufgabe": "6-sql", "runde": 1, "ok": 7, "von": 7, "tokens": 2928, "sekunden": 530, "stopp": "end_turn", "fehler": ""}
+{"engine": "Strata-FlashNext", "aufgabe": "7-rechnung", "runde": 1, "ok": 11, "von": 11, "tokens": 10592, "sekunden": 1816, "stopp": "end_turn", "fehler": ""}
+{"engine": "Strata-FlashNext", "aufgabe": "8-formel", "runde": 1, "ok": 10, "von": 12, "tokens": 14199, "sekunden": 2468, "stopp": "end_turn", "fehler": "FAIL unbekannte Namen: kein Fehler geworfen\nFAIL min ohne Argument: min(): Position 0, erwartet 4"}
+{"engine": "Strata-FlashNext", "aufgabe": "8-formel", "runde": 2, "ok": 12, "von": 12, "tokens": 14729, "sekunden": 2652, "stopp": "end_turn", "fehler": ""}
+{"engine": "Ollama-27B-40k", "aufgabe": "2-zeitzonen", "runde": 1, "ok": 8, "von": 10, "tokens": 12017, "sekunden": 394, "stopp": "end_turn", "fehler": "FAIL doppelte Ortszeit: erwartet [\"2026-10-25T00:30:00.000Z\"], erhalten [\"2026-10-25T01:30:00.000Z\"]\nFAIL fehlende Ortszeit westlich von UTC: erwartet [\"2026-03-08T07:30:00.000Z\"], erhalten [\"2026-03-08T06:30:00.000Z\"]"}
+{"engine": "Ollama-27B-40k", "aufgabe": "2-zeitzonen", "runde": 2, "ok": 0, "von": 10, "tokens": 40000, "sekunden": 1360, "stopp": "max_tokens", "fehler": "Die Antwort enthielt keinen vollständigen Codeblock."}
+{"engine": "Ollama-27B-40k", "aufgabe": "5-csv", "runde": 1, "ok": 12, "von": 12, "tokens": 35332, "sekunden": 1229, "stopp": "end_turn", "fehler": ""}
+{"engine": "Ollama-27B-40k", "aufgabe": "8-formel", "runde": 1, "ok": 11, "von": 12, "tokens": 35527, "sekunden": 1169, "stopp": "end_turn", "fehler": "FAIL min ohne Argument: min(): Position 0, erwartet 4"}
+{"engine": "Ollama-27B-40k", "aufgabe": "8-formel", "runde": 2, "ok": 12, "von": 12, "tokens": 3827, "sekunden": 110, "stopp": "end_turn", "fehler": ""}
+{"engine": "Qwen4-35B", "aufgabe": "1-termine", "runde": 1, "ok": 10, "von": 10, "tokens": 5253, "sekunden": 121, "stopp": "end_turn", "fehler": ""}
+{"engine": "Qwen4-35B", "aufgabe": "2-zeitzonen", "runde": 1, "ok": 10, "von": 10, "tokens": 16147, "sekunden": 362, "stopp": "end_turn", "fehler": ""}
+{"engine": "Qwen4-35B", "aufgabe": "3-cache-bugfix", "runde": 1, "ok": 12, "von": 12, "tokens": 6548, "sekunden": 144, "stopp": "end_turn", "fehler": ""}
+{"engine": "Qwen4-35B", "aufgabe": "4-wiederholen", "runde": 1, "ok": 12, "von": 12, "tokens": 3805, "sekunden": 82, "stopp": "end_turn", "fehler": ""}
+{"engine": "Qwen4-35B", "aufgabe": "5-csv", "runde": 1, "ok": 10, "von": 12, "tokens": 20342, "sekunden": 442, "stopp": "end_turn", "fehler": "FAIL zu viele Felder mit Zeilennummer: falscher Fehler: Error: Zeile 3: zu viele Felder (Spalten: 2, Felder: 3)\nFAIL offenes Anfuehrungszeichen mit Zeilennummer: falscher Fehler: Error: Zeile 1: nicht geschlossenes Anführungszeichen"}
+{"engine": "Qwen4-35B", "aufgabe": "5-csv", "runde": 2, "ok": 12, "von": 12, "tokens": 10973, "sekunden": 246, "stopp": "end_turn", "fehler": ""}
+{"engine": "Qwen4-35B", "aufgabe": "6-sql", "runde": 1, "ok": 7, "von": 7, "tokens": 2272, "sekunden": 48, "stopp": "end_turn", "fehler": ""}
+{"engine": "Qwen4-35B", "aufgabe": "7-rechnung", "runde": 1, "ok": 11, "von": 11, "tokens": 5720, "sekunden": 123, "stopp": "end_turn", "fehler": ""}
+{"engine": "Qwen4-35B", "aufgabe": "8-formel", "runde": 1, "ok": 0, "von": 12, "tokens": 40000, "sekunden": 882, "stopp": "max_tokens", "fehler": "Die Antwort enthielt keinen vollständigen Codeblock."}
+{"engine": "Qwen4-35B", "aufgabe": "8-formel", "runde": 2, "ok": 3, "von": 12, "tokens": 15970, "sekunden": 345, "stopp": "end_turn", "fehler": "FAIL Vergleiche mit niedrigstem Vorrang: Unerwartetes Zeichen '=' (Position 3)\nZeitueberschreitung: das Programm haengt"}
+{"engine": "qwen4-medium", "aufgabe": "5-csv", "runde": 1, "ok": 9, "von": 12, "tokens": 23483, "sekunden": 547, "stopp": "end_turn", "fehler": "FAIL Trennzeichen in Anfuehrungszeichen zaehlt nicht: erwartet [{\"a,b,c\":\"1\",\"d\":\"2\"}], erhalten [{\"a,b,c\\\"\":\"1\",\"d\":\"2\"}]\nFAIL Anfuehrungszeichen, Umbruch und Trennzeichen im Feld: erwartet [{\"a\":\"x \\\"y\\\", z\",\"b\":\"1\\r\\n2\"}], erhalten [{\"a\":\"x \\\"y\\\", z\\\"\",\"b\":\"1\\r\\n2\\\"\"}]\nFAIL Zeile mit leerem Feld in Anfuehrungszeichen zaehlt: erwartet [{\"a\":\"\",\"b\":\"\"}], erhalten [{\"a\":\"\\\"\",\"b\":\"\"}]"}
+{"engine": "qwen4-medium", "aufgabe": "5-csv", "runde": 2, "ok": 11, "von": 12, "tokens": 6120, "sekunden": 611, "stopp": "end_turn", "fehler": "FAIL Anfuehrungszeichen, Umbruch und Trennzeichen im Feld: erwartet [{\"a\":\"x \\\"y\\\", z\",\"b\":\"1\\r\\n2\"}], erhalten [{\"a\":\"x y, z\",\"b\":\"1\\r\\n2\"}]"}
+{"engine": "qwen4-medium", "aufgabe": "8-formel", "runde": 1, "ok": 0, "von": 12, "tokens": 40000, "sekunden": 939, "stopp": "max_tokens", "fehler": "Die Antwort enthielt keinen vollständigen Codeblock."}

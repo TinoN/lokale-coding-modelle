@@ -1,0 +1,354 @@
+Let me break down this problem:
+
+1. **Input**: 
+   - `arbeitszeiten`: array of intervals (work hours)
+   - `belegt`: array of intervals (busy times)
+   - `opt`: `{ dauer, raster, puffer }` - duration, grid spacing, buffer
+
+2. **Output**: Array of possible start times (multiples of `raster` from midnight), ascending, no duplicates.
+
+3. **Rules**:
+   - Start time must be a multiple of `raster`
+   - The appointment (`dauer` minutes) must fit entirely within work hours (considering merged work intervals)
+   - Between the appointment and any busy interval, there must be at least `puffer` minutes before and after. The buffer can extend outside work hours.
+   - Inputs can be unsorted and overlapping. Intervals with `ende <= start` are ignored.
+   - Don't mutate inputs.
+
+**Algorithm**:
+1. Filter out invalid intervals (ende <= start) from both `arbeitszeiten` and `belegt`.
+2. Merge `arbeitszeiten` into non-overlapping, sorted intervals (this gives us the "free" work windows).
+3. For each merged work interval, determine the valid start times:
+   - Start time `s` must satisfy:
+     - `s` is a multiple of `raster`
+     - The appointment `[s, s + dauer]` fits within the work interval: `s >= workStart` and `s + dauer <= workEnd`
+     - The buffer zones don't overlap with busy intervals:
+       - Buffer before: `[s - puffer, s]` must not overlap with any busy interval
+       - Buffer after: `[s + dauer, s + dauer + puffer]` must not overlap with any busy interval
+       - Actually, more precisely: the gap between `[s, s + dauer]` and any busy interval `[bStart, bEnd]` must be at least `puffer`. This means:
+         - If busy interval is before the appointment: `s - bEnd >= puffer` (i.e., the busy interval ends at least `puffer` minutes before the appointment starts)
+         - If busy interval is after the appointment: `bStart - (s + dauer) >= puffer` (i.e., the busy interval starts at least `puffer` minutes after the appointment ends)
+         - If busy interval overlaps with the appointment: invalid (gap is negative)
+         
+   Wait, let me reconsider. "Zwischen dem Termin und jedem belegten Intervall liegen mindestens `puffer` Minuten, davor und danach."
+
+   So between the appointment `[s, s+dauer]` and each busy interval `[bStart, bEnd]`:
+   - If the busy interval is before the appointment: `s - bEnd >= puffer`
+   - If the busy interval is after the appointment: `bStart - (s + dauer) >= puffer`
+   - If they overlap: invalid
+
+   Equivalently: `s - bEnd >= puffer` OR `bStart - (s + dauer) >= puffer`
+
+   This means: NOT `(bEnd > s - puffer)` AND NOT `(bStart < s + dauer + puffer)`
+   
+   Or: for each busy interval, either `bEnd <= s - puffer` or `bStart >= s + dauer + puffer`.
+
+   Let me think of it differently. The "forbidden zone" around a busy interval is `[bStart - puffer, bEnd + puffer]`. The appointment `[s, s+dauer]` must not intersect with this forbidden zone.
+
+   Two intervals `[a, b]` and `[c, d]` intersect iff `a < d AND c < b`.
+   
+   So `[s, s+dauer]` intersects `[bStart - puffer, bEnd + puffer]` iff:
+   `s < bEnd + puffer` AND `bStart - puffer < s + dauer`
+   
+   So the appointment is valid with respect to this busy interval iff:
+   `s >= bEnd + puffer` OR `s + dauer <= bStart - puffer`
+
+   Which means: `s >= bEnd + puffer` OR `s <= bStart - puffer - dauer`
+
+   So for each busy interval, we create a "blocked zone" for start times:
+   `s > bEnd + puffer - 1` is not required... let me be more careful.
+
+   The appointment is blocked by busy interval `[bStart, bEnd]` if:
+   `s < bEnd + puffer` AND `s > bStart - puffer - dauer`
+   
+   i.e., `bStart - puffer - dauer < s < bEnd + puffer`
+
+   Since we're dealing with discrete multiples of `raster`, we need to be careful about strict vs non-strict inequalities.
+
+   Let me re-derive:
+   - Appointment: `[s, s + dauer]`
+   - Busy with buffer: `[bStart - puffer, bEnd + puffer]`
+   - They must NOT overlap: `s + dauer <= bStart - puffer` OR `s >= bEnd + puffer`
+   - Blocked: `s + dauer > bStart - puffer` AND `s < bEnd + puffer`
+   - Blocked: `s > bStart - puffer - dauer` AND `s < bEnd + puffer`
+
+   So for a given start time `s`, it's blocked by busy interval `[bStart, bEnd]` if:
+   `bStart - puffer - dauer < s < bEnd + puffer`
+
+   Now, for efficiency, I can:
+   1. Merge work intervals
+   2. Merge blocked intervals (create blocked zones from busy intervals)
+   3. For each work interval, compute valid start times (multiples of raster where the appointment fits and doesn't hit any blocked zone)
+
+   Actually, let me think about this more efficiently.
+
+   Step 1: Merge work intervals → gives us the windows where appointments can fit.
+   Step 2: For each busy interval, create a "blocked" interval for start times: `(bStart - puffer - dauer, bEnd + puffer)` (open interval). Merge these blocked intervals.
+   Step 3: For each merged work interval `[ws, we]`, the valid start times are multiples of `raster` in `[ws, we - dauer]` that don't fall in any blocked interval.
+
+   Let me implement this step by step:
+
+   ```ts
+   export function freieTermine(arbeitszeiten: Intervall[], belegt: Intervall[], opt: { dauer: number; raster: number; puffer: number }): number[] {
+     // 1. Filter and merge work intervals
+     const workIntervals = mergeIntervals(arbeitszeiten.filter(iv => iv.ende > iv.start));
+     
+     // 2. Create blocked intervals for start times from busy intervals
+     const { dauer, raster, puffer } = opt;
+     const blockedIntervals = mergeIntervals(
+       belegt
+         .filter(iv => iv.ende > iv.start)
+         .map(iv => ({ start: iv.start - puffer - dauer, ende: iv.ende + puffer }))
+     );
+     
+     // 3. For each work interval, find valid start times
+     const result: number[] = [];
+     for (const wi of workIntervals) {
+       const rangeStart = wi.start;
+       const rangeEnd = wi.ende - dauer;
+       if (rangeEnd < rangeStart) continue;
+       
+       // Find first multiple of raster >= rangeStart
+       let s = Math.ceil(rangeStart / raster) * raster;
+       
+       while (s <= rangeEnd) {
+         // Check if s is blocked
+         if (!isBlocked(s, blockedIntervals)) {
+           result.push(s);
+         }
+         s += raster;
+       }
+     }
+     
+     return result;
+   }
+   ```
+
+   Wait, for `isBlocked`, I need to check if `s` is in any blocked interval. Since blocked intervals are merged and sorted, I can use binary search or a pointer approach.
+
+   Actually, for efficiency, I can use a pointer that advances through blocked intervals as `s` increases. Since both the start times and blocked intervals are sorted, this is O(n + m) per work interval.
+
+   Let me also handle edge cases:
+   - If `dauer <= 0`, every multiple of raster in work hours would be valid? Actually the problem says "Der Termin (dauer Minuten) liegt ganz in der Arbeitszeit" - I'll assume dauer > 0.
+   - If `raster <= 0`, that's undefined. I'll assume it's positive.
+
+   Let me refine the blocked check. A start time `s` is blocked if there exists a blocked interval `[bs, be]` such that `bs < s < be`. 
+
+   Wait, I derived: blocked if `bStart - puffer - dauer < s < bEnd + puffer`. So the blocked interval for start times is the open interval `(bStart - puffer - dauer, bEnd + puffer)`.
+
+   For the merge, I'll treat these as closed intervals `[bStart - puffer - dauer, bEnd + puffer]` and then when checking, I'll use strict inequalities.
+
+   Actually, let me reconsider. Since we're dealing with integers (minutes since midnight) and raster (which is also presumably an integer), and we're checking `bs < s < be`, I can convert to closed interval `[bs + 1, be - 1]` if we're working with integers. But actually, the values might not be integers in general... well, "Minuten seit Mitternacht" suggests integers, but let me keep it general.
+
+   Actually, let me just use the open interval condition directly: `s` is blocked if `bs < s && s < be`.
+
+   For the merging of blocked intervals, I'll use the standard merge but treat them as closed intervals `[bStart - puffer - dauer, bEnd + puffer]`. Then when checking, I'll check strict inequality.
+
+   Hmm, actually this gets tricky. Let me just use the condition `bs < s < be` directly and merge the blocked intervals as open intervals. For merging open intervals, two open intervals `(a, b)` and `(c, d)` merge if `c < b` (they overlap or are adjacent in the "touching" sense... wait, open intervals don't include endpoints so `(0,2)` and `(2,4)` don't overlap).
+
+   Actually for this problem, since we're checking if a point falls strictly inside a blocked interval, I can:
+   - Represent blocked intervals as `[start, end]` (closed) where start = bStart - puffer - dauer and end = bEnd + puffer
+   - Merge them as if they were closed (overlapping or adjacent closed intervals merge)
+   - When checking, use strict inequality: `start < s < end`
+
+   Wait, but if two blocked intervals are adjacent (one ends where the other starts), they don't actually create a continuous blocked region for the strict inequality check. E.g., blocked intervals `(0, 2)` and `(2, 4)` - point 2 is NOT blocked. But if I merge them as `[0,4]` and check `0 < 2 < 4`, I'd incorrectly say 2 is blocked.
+
+   Hmm, but can this actually happen? Two blocked intervals from different busy intervals: `(b1Start - puffer - dauer, b1End + puffer)` and `(b2Start - puffer - dauer, b2End + puffer)`. For these to be adjacent (not overlapping), we'd need `b1End + puffer = b2Start - puffer - dauer`, i.e., `b2Start - b1End = dauer + 2*puffer`. This is possible.
+
+   OK so I need to be more careful. Let me merge the blocked intervals, but when checking a point, use the strict inequality. For merging, I'll merge if they actually overlap (not just touch): `nextStart < currentEnd` (strictly less than). If `nextStart == currentEnd`, they don't merge because the touching point is not blocked.
+
+   Wait, let me reconsider. If I have open intervals `(a, b)` and `(b, c)`, they don't merge. But if I have `(a, c)` (from a single busy interval), it blocks all points strictly between a and c.
+
+   For merging open intervals: `(a, b)` and `(c, d)` merge iff `c < b` (they overlap). If `c == b`, they don't overlap and don't merge. If `c > b`, they don't overlap.
+
+   But actually, for practical purposes, if I merge closed intervals `[a, b]` and `[c, d]` where `c <= b`, I get `[a, max(b,d)]`. Then when checking, I use `a < s < max(b,d)`. If two intervals were touching (`c == b`), merging them to `[a, max(b,d)]` and checking `a < s < max(b,d)` would block point `b` which shouldn't be blocked.
+
+   So I should merge only when `c < b` (strict), not `c <= b`.
+
+   Actually, let me just think of it differently. Let me merge as closed intervals but then when checking, use strict inequality on both ends. The only issue is when two intervals touch. Let me handle it:
+
+   Merge blocked intervals as closed intervals. Then when checking if `s` is blocked, check if `s` falls strictly inside any merged interval: `mergedStart < s && s < mergedEnd`.
+
+   If two intervals touch (end of one = start of next), they get merged into one. The touching point would have `mergedStart < touchingPoint < mergedEnd` which is true (assuming the merged interval is larger). But the touching point should NOT be blocked by either original interval (since both are open at that end).
+
+   Hmm, this is a problem. Let me just not merge touching intervals. I'll merge only when `nextStart < currentEnd` (strictly less).
+
+   Actually wait - let me reconsider whether touching can happen in practice. Two blocked intervals touch when `b1End + puffer = b2Start - puffer - dauer`. That means `b2Start - b1End = dauer + 2*puffer`. This is possible but unlikely in practice. Let me handle it correctly anyway.
+
+   So my merge function for blocked intervals should merge only if `next.start < current.ende` (strict). If `next.start == current.ende`, don't merge.
+
+   Let me implement this properly:
+
+   ```ts
+   function mergeIntervalsStrict(intervals: Intervall[]): Intervall[] {
+     if (intervals.length === 0) return [];
+     const sorted = [...intervals].sort((a, b) => a.start - b.start);
+     const merged: Intervall[] = [{ ...sorted[0] }];
+     for (let i = 1; i < sorted.length; i++) {
+       const last = merged[merged.length - 1];
+       if (sorted[i].start < last.ende) { // strict: only merge if overlapping
+         last.ende = Math.max(last.ende, sorted[i].ende);
+       } else {
+         merged.push({ ...sorted[i] });
+       }
+     }
+     return merged;
+   }
+   ```
+
+   And for checking:
+   ```ts
+   function isBlocked(s: number, blocked: Intervall[]): boolean {
+     for (const b of blocked) {
+       if (b.ende <= s) continue;
+       if (s < b.start) break; // wait, this doesn't work with strict
+       // Actually: blocked if b.start < s < b.ende
+       if (b.start < s && s < b.ende) return true;
+     }
+     return false;
+   }
+   ```
+
+   Hmm, with sorted non-overlapping intervals (non-overlapping in the strict sense, meaning no two intervals overlap), I can do a pointer approach:
+
+   Since start times are increasing and blocked intervals are sorted, I can use a pointer:
+
+   ```ts
+   let bi = 0; // pointer into blocked intervals
+   for (let s = firstStart; s <= rangeEnd; s += raster) {
+     // Advance pointer past blocked intervals that end at or before s
+     while (bi < blocked.length && blocked[bi].ende <= s) bi++;
+     // Check if s is in blocked[bi]
+     if (bi < blocked.length && blocked[bi].start < s && s < blocked[bi].ende) {
+       // blocked, skip
+     } else {
+       result.push(s);
+     }
+   }
+   ```
+
+   Wait, but `blocked[bi].ende <= s` means the blocked interval ends at or before `s`. Since we check `s < blocked[bi].ende` for blocking, if `blocked[bi].ende <= s`, then `s < blocked[bi].ende` is false, so it's not blocked. Good.
+
+   And `blocked[bi].start < s` - if `blocked[bi].start >= s`, then `s` is before this blocked interval, so not blocked. But since intervals are sorted and non-overlapping (strictly), and we've advanced past all intervals ending before or at `s`, if `blocked[bi].start >= s`, then `s` is not blocked. Good.
+
+   Actually wait - I said the intervals are "non-overlapping in the strict sense". After merging with strict overlap, can two intervals touch? Yes: `[a, b]` and `[b, c]` would not be merged (since `b < b` is false). But they're adjacent. In this case, `s = b` would not be blocked by either (since we need strict inequality). That's correct!
+
+   But wait, can `blocked[bi].start == s`? If so, `blocked[bi].start < s` is false, so not blocked. And `blocked[bi].start == s` means `s` is at the left boundary of the blocked interval, which is an open boundary, so it should NOT be blocked. Correct.
+
+   OK, I think the algorithm is correct. Let me also handle the `Math.ceil` for negative numbers properly. Since all times are "Minuten seit Mitternacht", they should be non-negative. But let's be safe.
+
+   Actually, `Math.ceil(-1 / 5) * 5 = 0` which is correct (first multiple of 5 >= -1 is 0). And `Math.ceil(3 / 5) * 5 = 5`. OK, `Math.ceil` works fine.
+
+   Wait, but if `rangeStart` is already a multiple of `raster`, `Math.ceil(rangeStart / raster) * raster` should return `rangeStart`. Let's check: `Math.ceil(10 / 5) * 5 = 2 * 5 = 10`. Yes, correct.
+
+   Let me also think about whether `dauer` could be 0 or negative. The problem says "Der Termin (dauer Minuten) liegt ganz in der Arbeitszeit". I'll assume `dauer >= 0`. If `dauer == 0`, the appointment is instantaneous. If `dauer < 0`, that's nonsensical but I'll just let the math handle it (no valid times since `rangeEnd < rangeStart`).
+
+   What about `raster == 0`? That would cause division by zero. I'll assume `raster > 0`.
+
+   Let me also think about whether I need to consider that work intervals might extend beyond midnight or start at negative times. The problem says "Minuten seit Mitternacht" so they should be >= 0. I won't add extra checks.
+
+   One more thing: the problem says "Überlappende oder direkt aneinandergrenzende Arbeitszeiten gelten als eine durchgehende Arbeitszeit." So for merging work intervals, I should merge touching ones too (non-strict overlap: `next.start <= current.ende`). This is the standard merge.
+
+   For the blocked intervals, I use strict overlap as discussed.
+
+   Let me write the final solution:
+
+   ```ts
+   export type Intervall = { start: number; ende: number };
+
+   export function freieTermine(
+     arbeitszeiten: Intervall[],
+     belegt: Intervall[],
+     opt: { dauer: number; raster: number; puffer: number }
+   ): number[] {
+     const { dauer, raster, puffer } = opt;
+
+     // Merge work intervals (merge touching too)
+     const validWork = arbeitszeiten.filter(iv => iv.ende > iv.start).map(iv => ({ ...iv }));
+     const workMerged = mergeIntervals(validWork, true);
+
+     // Build blocked intervals for start times
+     const validBusy = belegt.filter(iv => iv.ende > iv.start);
+     const blockedRaw = validBusy.map(iv => ({
+       start: iv.start - puffer - dauer,
+       ende: iv.ende + puffer,
+     }));
+     // Remove any that are empty (ende <= start)
+     const blockedNonEmpty = blockedRaw.filter(iv => iv.ende > iv.start);
+     const blockedMerged = mergeIntervals(blockedNonEmpty, false); // strict: don't merge touching
+
+     // Collect results
+     const result: number[] = [];
+     let bi = 0;
+
+     for (const wi of workMerged) {
+       const rangeStart = wi.start;
+       const rangeEnd = wi.ende - dauer;
+       if (rangeEnd < rangeStart) continue;
+
+       // First multiple of raster >= rangeStart
+       let s = Math.ceil(rangeStart / raster) * raster;
+
+       while (s <= rangeEnd) {
+         // Advance blocked pointer
+         while (bi < blockedMerged.length && blockedMerged[bi].ende <= s) {
+           bi++;
+         }
+         // Check if blocked
+         if (bi < blockedMerged.length && blockedMerged[bi].start < s && s < blockedMerged[bi].ende) {
+           // blocked, skip
+         } else {
+           result.push(s);
+         }
+         s += raster;
+       }
+     }
+
+     return result;
+   }
+
+   function mergeIntervals(intervals: Intervall[], mergeTouching: boolean): Intervall[] {
+     if (intervals.length === 0) return [];
+     const sorted = intervals.slice().sort((a, b) => a.start - b.start || a.ende - b.ende);
+     const merged: Intervall[] = [{ start: sorted[0].start, ende: sorted[0].ende }];
+     for (let i = 1; i < sorted.length; i++) {
+       const last = merged[merged.length - 1];
+       const curr = sorted[i];
+       const overlap = mergeTouching ? curr.start <= last.ende : curr.start < last.ende;
+       if (overlap) {
+         last.ende = Math.max(last.ende, curr.ende);
+       } else {
+         merged.push({ start: curr.start, ende: curr.ende });
+       }
+     }
+     return merged;
+   }
+   ```
+
+   Wait, I need to be careful about the pointer `bi` across work intervals. Since work intervals are sorted and non-overlapping, and within each work interval we iterate start times in increasing order, the pointer `bi` should correctly advance across work intervals too. Let me verify:
+
+   - Work interval 1: start times from s1 to e1
+   - Work interval 2: start times from s2 to e2, where s2 > e1 (since work intervals don't overlap)
+
+   After processing work interval 1, `bi` points to the first blocked interval with `ende > e1`. For work interval 2, start times start at s2 > e1, so `blockedMerged[bi].ende > e1 >= s1` but might be <= s2. The while loop `blockedMerged[bi].ende <= s` will advance it further. So it's correct.
+
+   Actually, I realize there might be an issue. The pointer `bi` is shared across work intervals. After the inner while loop for a work interval, `bi` might point to a blocked interval that starts before the next work interval's start times. Let me trace through:
+
+   After work interval 1, `bi` points to the first blocked interval where `ende > last_s_in_work1`. Since work intervals don't overlap, the first start time in work interval 2 is >= end of work interval 1 > last_s_in_work1 (approximately). So `bi` might need to advance further. The while loop handles this.
+
+   Actually, `last_s_in_work1 <= rangeEnd1 = work1.ende - dauer`. And the first `s` in work interval 2 is `>= work2.start`. Since work intervals are merged (non-overlapping, non-touching), `work2.start > work1.ende`. So `work2.start > work1.ende >= last_s_in_work1 + dauer >= last_s_in_work1`. So `bi` will advance if needed. Good.
+
+   Let me also double-check: I'm copying intervals with `{ ...iv }` in `validWork`, so I'm not mutating the input. For `belegt`, I'm using `.map(iv => ({...}))` which creates new objects. Good.
+
+   Wait, I just realized: in `validWork`, I filter and then spread each element. But `belegt` - I filter and then map. The original arrays are not mutated. Good.
+
+   Let me also think about whether `raster` could be such that no valid start times exist in a work interval. The `while (s <= rangeEnd)` loop handles this - if the first `s` > `rangeEnd`, the loop doesn't execute.
+
+   I think the solution is correct. Let me finalize it.
+
+   One edge case: what if `dauer` is 0? Then `rangeEnd = wi.ende` and the blocked intervals become `start: iv.start - puffer, ende: iv.ende + puffer`. The appointment is a point `[s, s]`. This should work fine.
+
+   Another edge case: what if there are no work intervals? Then `workMerged` is empty, the outer loop doesn't execute, and we return an empty array. Good.
+
+   What if `puffer` is 0? Then blocked intervals are `[iv.start - dauer, iv.ende]`. The condition becomes: the appointment `[s, s+dauer]` must not overlap with any busy interval `[iv.start, iv.ende]` (since buffer is 0). The blocked start times are those where `iv.start - dauer < s < iv.ende`, i.e., `s > iv.start - dauer` and `s < iv.ende`. This means `s + dauer > iv.start` and `s < iv.ende`. The appointment `[s, s+dauer]` overlaps with `[iv.start, iv.ende]` iff `s < iv.ende` and `s + dauer > iv.start`. Yes, that's exactly the overlap condition. 
+
+   I'm satisfied the solution is correct. Let me write the final version.

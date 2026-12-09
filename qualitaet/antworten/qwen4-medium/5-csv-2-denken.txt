@@ -1,0 +1,150 @@
+Let me analyze the bugs.
+
+The input presumably: header `"a,b,c";d` with delimiter `;`. Wait, expected `[{"a,b,c":"1","d":"2"}]` and got `{"a,b,c\"": ...}` — hmm, the received key is `a,b,c"` which suggests the header line was `"a,b,c";d` — hmm no, got key `a,b,c"`. Hmm. Actually the received value shows JSON escaping: `{"a,b,c\"":"1","d":"2"}` means the key is `a,b,c"` — wait, JSON key `a,b,c\"` is `a,b,c"`. Hmm, so the header parsed as a quoted field? Let's think.
+
+Test 1: header presumably `"a,b,c";d` with rows `"1";2`? Actually expected values `{"a,b,c":"1","d":"2"}` — hmm, the record has values "1" and "2" as strings, so the row is `1;2`. Delimiter should be `;` (in header outside quotes there is `;` once, and `,` twice but inside quotes). Our detectDelimiter skips characters inside quotes... but our toggling logic `inQuotes = !inQuotes` is wrong: in a quoted field, `""` is an escaped quote, and also the closing detection isn't quite right. But with simple toggling `"a,b,c";d`, positions: `"` toggles inQuotes=true, then `a,b,c` skipped, then `"` toggles to false, then `;` counted. That seems fine. So why is the key `a,b,c"`?
+
+Hmm, wait. Maybe the header is `"a,b,c",d`? No — expected delimiter is `;`... Actually the test title: "Trennzeichen in Anfuehrungszeichen zaehlt nicht" = "delimiter inside quotes doesn't count". Expected output `{"a,b,c":"1","d":"2"}`. The received key is `a,b,c"` — that's odd. Unless the received JSON is `{"a,b,c\"":"1","d":"2"}` where the key is literally `a,b,c"`. Hmm, so header field 1 parsed as raw `"a,b,c` ... no wait, key with trailing quote means the quoted field parse... Hmm.
+
+Maybe header is `"a,b,c";d` and our parse... Let's trace parseCsv with our code. Wait — actually the bug might be elsewhere. Let's look at the third failure: "Zeile mit leerem Feld in Anfuehrungszeichen zaehlt: erwartet [{"a":"","b":""}], erhalten [{"a":"\"","b":""}]" — received record `{"a": "\"", "b": ""}` i.e. a = `"` (single quote char). Hmm so row line is `"";` maybe? A row `""` (an empty quoted field). Expected value `''` for field a? Wait expected `{"a":"","b":""}` — with input `"";` perhaps: field a = empty quoted string → `''`, field b missing → `''`. But we got a = `"`.
+
+Hmm, that suggests our reading treated `"` as not starting a quote — meaning `inQuotes` state was leaked? No, parsing is per line, independent of header state. Hmm.
+
+Wait — maybe the issue: the row parsing when a quoted field... Let me re-trace readField for input `""` at start of line: text[start] === '"'. position = start+1 → pointing to the second `"`. Loop: text[position] === QUOTE and text[position+1] is not quote (maybe `;` or end) → closed = true, position += 1. chunks.push(text.slice(segmentStart=start+1, position)) — hmm segmentStart = start+1 and position now start+2 after increment. So slice(start+1, start+2) = `"` — the closing quote! That's the bug: we push text from segmentStart to position *after* incrementing past the closing quote. We should slice up to the position of the closing quote before incrementing.
+
+Yes! Bug: 
+```
+closed = true;
+position += 1;
+break;
+```
+then `chunks.push(text.slice(segmentStart, position))` includes the closing quote character. Wait but then in the earlier code we also do `chunks.push(text.slice(position, valueEnd))`. So value = ... + closing quote + rest. So a quoted field `x` would become `x"` + rest. Hmm, but tests 4,5 etc. passed? Let's check test 2: header `a;b`, row `"x ""y"", z";"1\r\n2"`? Expected `{"a":"x \"y\", z","b":"1\r\n2"}` i.e. a = `x "y", z`, b = `1\r\n2`. Received a = `x "y", z"` and b = `1\r\n2"`. Yes! Both fields got an extra trailing `"`. That confirms the closing-quote inclusion bug.
+
+Wait but then why would 9 of 12 pass? Because simple unquoted fields work. And test 1's header: `"a,b,c";d` → quoted field would be `a,b,c"` after parse... hmm, key received `a,b,c"` — yes! `a,b,c` + `"` = `a,b,c"`. Exactly matches. Great, single bug confirmed.
+
+So fix: capture end position of closing quote correctly.
+
+Rewrite readField:
+
+```
+function readField(text, start, delimiter): Field {
+  const length = text.length;
+  if (text[start] === QUOTE) {
+    let position = start + 1;
+    let segmentStart = position;
+    const chunks: string[] = [];
+    let closed = false;
+    let contentEnd = position;
+
+    while (position < length) {
+      if (text[position] === QUOTE) {
+        if (text[position + 1] === QUOTE) {
+          chunks.push(text.slice(segmentStart, position));
+          position += 2;
+          segmentStart = position;
+          continue;
+        }
+        closed = true;
+        contentEnd = position;
+        break;
+      }
+      position += 1;
+    }
+
+    if (!closed) {
+      return { value: '', next: length, end: END_UNCLOSED_QUOTE };
+    }
+
+    chunks.push(text.slice(segmentStart, contentEnd));
+    const valueEnd = findFieldValueEnd(text, contentEnd + 1, delimiter);
+    chunks.push(text.slice(contentEnd + 1, valueEnd));
+
+    return closeField(text, valueEnd, delimiter, chunks.join(''));
+  }
+  ...
+}
+```
+
+That's the fix. Let me also double check other details and possibly other hidden issues, e.g. delimiter detection toggling with `""` inside quotes — with proper handling it'd be better to track quote state properly. Let's improve detectDelimiter to handle `""` escapes:
+
+```
+function detectDelimiter(headerLine) {
+  const counts = new Map();
+  let inQuotes = false;
+  let position = 0;
+  while (position < headerLine.length) {
+    const char = headerLine[position];
+    if (char === QUOTE) {
+      if (inQuotes && headerLine[position+1] === QUOTE) { position += 2; continue; }
+      inQuotes = !inQuotes;
+      position += 1;
+      continue;
+    }
+    if (!inQuotes && isDelimiterCandidate(char)) counts.set(...)
+    position += 1;
+  }
+}
+```
+
+Also there's a subtlety: "Zeilen ganz ohne Zeichen werden übersprungen" — a line containing only `""` (a quoted empty field) counts as content. skipBlankLines only skips actual line breaks, so a line `""` is content — good.
+
+Another subtlety: after reading a row, if end is END_DELIMITER we continue the inner loop; fine.
+
+Also potential issue: the "row starts with blank-line skip" then read rows. If the row ends at END_LINE, outer loop continues and skips blank lines. Good.
+
+Edge case: a line that contains only spaces? "Zeilen ganz ohne Zeichen" — literally lines without characters. A line with only spaces has characters, so it counts. We keep as-is (9/12 passed already, don't break passing behavior).
+
+Also note: for an unclosed quote error message we report the row's start line — good.
+
+Another consideration: `closeField` when valueEnd is at a line break: `next: end + lineBreakLength`. Good.
+
+One more: header line detection uses findLineEnd which stops at CR or LF. Good.
+
+Let me also consider: what about a quoted field followed by trailing content that spans a line break — e.g. `"a"b\nc`? We append `b` + rest until line end. Fine.
+
+Now write the full file again with the fix and improved delimiter detection. Keep same style.
+
+Let me verify test 2 fully with fixed code. Text: probably
+
+```
+a;b
+"x ""y"", z";"1
+2"
+```
+Wait expected b = `1\r\n2`, so the file uses `\r\n`. Header line = `a;b`, delimiter `;`. Row starts at the line `"x ""y"", z";"1\r\n2"`. readField at `"x ""y"", z"`: start quote. position=start+1. scanning: chars `x `, then `""` at some point → push slice `x ` ... let's do: text: `"x ""y"", z"`. positions relative: 0:`"`,1:`x`,2:` `,3:`"`,4:`"`,5:`y`,6:`"`,7:`"`,8:`;`? Wait after `y""` there's `, z"` then `;`. Let's index: `" x  space " " y " " ,  space z "`:
+0 `"`
+1 `x`
+2 ` `
+3 `"`
+4 `"`
+5 `y`
+6 `"`
+7 `"`
+8 `,`
+9 ` `
+10 `z`
+11 `"`
+12 `;`
+
+start=0 (row start). readField: position=1, segmentStart=1.
+- pos1 `x` → pos2. pos2 ` ` → pos3. pos3 `"` and text[4]==`"` → chunks.push(slice(1,3)) = `x `, position=5, segmentStart=5.
+- pos5 `y` → 6. pos6 `"` and text[7]==`"` → push slice(5,6)=`y`, position=8, segmentStart=8.
+- pos8 `,` → 9. pos9 ` ` → 10. pos10 `z` → 11. pos11 `"` text[12]==`;` not quote → closed, contentEnd=11, break.
+- chunks.push(slice(8,11)) = `, z`. chunks = [`x `, `y`, `, z`].
+- valueEnd = findFieldValueEnd(text, 12, ';') → text[12]===';' → 12.
+- chunks.push(text.slice(12,12)) = ''.
+- join = `x "y", z`. closeField(text,12,';',`x "y", z`) → end=12 < length, text[12]===';' → next 13, END_DELIMITER. ✓
+
+Next field starts at 13: `"1\r\n2"`. quoted: position=14... scanning: pos14 `1` → 15; pos15 `\r` → 16; pos16 `\n` → 17; pos17 `2` → 18; pos18 `"` text[19] undefined → closed, contentEnd=18. chunks: segmentStart=14, push slice(14,18) = `1\r\n2`. valueEnd = findFieldValueEnd(text,19,';') = 19 (length) → push slice(19,19)=''. join = `1\r\n2`. closeField: end=19 >= length → END_EOF. Row fields = [`x "y", z`, `1\r\n2`]. ✓
+
+Good. Note: line numbering with `\r\n` counts as one line — our lineNumberAt handles CR followed by LF as one increment. ✓
+
+Also test 1: header `"a,b,c";d`. Wait but with our quoted-field parse of header: readField gives key `a,b,c` (trimmed) after fix. Delimiter detection: `"` at 0 → inQuotes true, pos1. Chars until pos6 `"`: `a,b,c` skipped since inQuotes. pos6 `"`: text[7] is `;` not quote → inQuotes=false, pos=7. pos7 `;` counted. pos8 `d`. counts `;` = 1 → delimiter `;`. ✓ Row `1;2`? Hmm expected values `1` and `2` as strings but maybe the CSV had `1;2`. Row fields = [`1`,`2`] → record {`a,b,c`: `1`, `d`: `2`}. ✓
+
+Test 3: row `"";` maybe, or `""` alone? Expected `{"a":"","b":""}` — two columns a and b. If row is `"";` → fields: readField at `""` → pos = start+1 = 1; text[1]==`"`, text[2]==`;` → closed, contentEnd=1; chunks.push(slice(1,1))=''; valueEnd = findFieldValueEnd(text, 2, ';') = 2 (text[2]===';') → push slice(2,2)=''; join=''; closeField(text,2) → next=3, END_DELIMITER. Then next field at 3 = `;`... wait row `"";` length 3, so text[2]===';' and after that position 3 = length → readField(text,3,...) → start >= length: text[3] undefined ≠ QUOTE; findFieldValueEnd(text,3,';')=3; closeField(end=3 >= length → END_EOF, value=''). So fields = ['', '']. Record: a='', b=''. ✓ (or row `""` → fields [''] → a='', b='' via missing.) ✓
+
+Now write final file. I'll keep structure and just fix, plus improve detectDelimiter.
+
+Also, minor: in readField non-quoted path, unchanged.
+
+Let me produce the final code with proper German comments.

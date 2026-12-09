@@ -1,0 +1,328 @@
+Let me analyze the failing tests:
+
+1. "zu viele Felder mit Zeilennummer" - The error says "Zeile 4" but apparently the expected line number is different.
+2. "offenes Anfuehrungszeichen mit Zeilennummer" - The error says "Zeile 2" but apparently the expected line number is different.
+
+The problem is about how line numbers are counted when fields contain newlines. Let me re-read the spec:
+
+"N ist die Zeile im Text (ab 1, leere Zeilen und Umbrüche in Feldern mitgezählt), in der der Datensatz beginnt."
+
+So the line number is where the record *starts* in the text. Let me think about what's going wrong.
+
+The issue is likely in how I track `lineNum`. When I process the header, I increment `lineNum` for each newline I encounter. But after the header, `lineNum` should be at the line where the first data record starts.
+
+Let me trace through an example for "zu viele Felder":
+Say the CSV is something like:
+```
+a,b
+1,2
+3,4,5
+```
+
+Header is "a,b" on line 1. After parsing header, `i` points to after `\n`, `lineNum` should be 2.
+
+Wait, let me look at my code more carefully. After the header is parsed, `headerEnd` is set to the position of the `\n` character. Then `i` is advanced past the `\n` (or `\r\n`). And `lineNum` is incremented by 1 (since we moved past one line ending).
+
+Wait no - in the header scanning loop, I increment `lineNum` when I encounter `\r` or `\n` INSIDE quotes. But for the header's own line ending, I don't increment `lineNum`. Let me look again:
+
+```
+else if (ch === '\n') { headerEnd = i; i++; break; }
+else if (ch === '\r') {
+  headerEnd = i; i++;
+  if (i < text.length && text[i] === '\n') i++;
+  break;
+}
+```
+
+Here I break out without incrementing `lineNum`. So after the header, `lineNum` is still 1. But the first data record is on line 2!
+
+That's the bug! After the header's line ending, I need to increment `lineNum` by 1.
+
+Similarly, for the "offenes Anfuehrungszeichen" test - say:
+```
+a,b
+1,"unclosed
+```
+
+After parsing the header "a,b", `lineNum` is 1, but it should be 2 for the data record. So the error would say "Zeile 1" but should say "Zeile 2".
+
+Wait, the error says "Zeile 2" - let me re-read. The test says:
+- "zu viele Felder mit Zeilennummer: falscher Fehler: Error: Zeile 4" - so the test expects something other than 4.
+- "offenes Anfuehrungszeichen mit Zeilennummer: falscher Fehler: Error: Zeile 2" - so the test expects something other than 2.
+
+Hmm, so the issue might be the opposite - I'm off by one in the other direction, or the newlines inside quoted fields are being double-counted.
+
+Wait, let me reconsider. After the header:
+- I scan the header text from `pos` to `headerEnd`
+- I don't increment `lineNum` for the header's own line ending
+- So `lineNum` is still 1 after the header
+
+But `i` is positioned AFTER the header's line ending (I do `i++` after finding the newline). So the next character to parse is the first character of the first data line.
+
+Then in the data parsing loop, when I encounter `\n` or `\r` in state 2 or 3 (end of field), I do `lineNum++`. But at that point, `lineNum` is 1, and after processing the first data line, it becomes 2. But the first data record starts on line 2, so `startLine` is captured as `lineNum` which is 1. That's wrong!
+
+So the fix is: after the header, increment `lineNum` by 1 to account for the header line.
+
+Let me add `lineNum++;` after the header scanning loop.
+
+Actually wait, let me look at the code flow again more carefully:
+
+1. Initial `lineNum = 1`
+2. Skip empty lines before header - `lineNum` is incremented for each empty line skipped
+3. Scan header - `lineNum` is NOT incremented for the header's own line ending (we just `break`)
+4. Now `lineNum` points to... the header line still. Because we didn't increment for the header's EOL.
+5. Then in the data loop, `startLine = lineNum` captures the header line number, not the data line number.
+
+So yes, after the header scan, I need to do `lineNum++` because we've moved past the header line.
+
+Wait, but what if the header has newlines inside quoted fields? Those are already handled (lineNum is incremented inside the scan). And the final `\n` or `\r\n` that ends the header line - we don't increment for that. So yes, adding `lineNum++` after the header scan should fix it.
+
+But wait - what about the initial "skip empty lines" loop? Let me check: after skipping empty lines, `lineNum` is the line number of the first non-empty line (the header). Then I scan the header. If the header spans multiple lines (due to quoted fields with newlines), `lineNum` is incremented correctly. But the final newline that ends the header record is NOT counted. So after the scan, `lineNum` still points to the line where the header *started*, not the next line.
+
+So the fix is: after the header scan loop, do `lineNum++`.
+
+Let me also check: what if `headerEnd === text.length` (no newline at end)? Then there's no next line, so it doesn't matter much. But to be safe, I'll add the increment only if `headerEnd < text.length`... actually no, even if `headerEnd === text.length`, we might still need to handle the case. Let me just always increment after the header scan since `i` has been moved past the newline (or to end of text).
+
+Actually, looking more carefully at the break condition:
+```
+else if (ch === '\n') { headerEnd = i; i++; break; }
+```
+After this, `i` is past the `\n`, and `lineNum` should be incremented because we moved to the next line. So yes, `lineNum++` after the loop.
+
+Similarly:
+```
+else if (ch === '\r') {
+  headerEnd = i; i++;
+  if (i < text.length && text[i] === '\n') i++;
+  break;
+}
+```
+Same thing, `lineNum++` needed.
+
+But what if `headerEnd === -1` (we reached end of text without finding a line ending)? Then there's no next line, and we return `[]` since there's no data. Actually no - if there's only a header with no data, we should return `[]`. But if `headerEnd === text.length`, then `i === text.length` after the loop, and the while loop in data parsing won't execute. So `lineNum++` is harmless there.
+
+Wait, actually when `headerEnd === -1` and we set `headerEnd = text.length`, and `i` might not have advanced past the text. Let me check: if the loop exits because `i >= text.length`, then `headerEnd` stays `-1` and we set it to `text.length`. But `i` is already at `text.length`. So the data loop won't execute.
+
+OK so the fix is simply: after the header scan (and after the `if (headerEnd === -1) headerEnd = text.length;` line), add `lineNum++`.
+
+Hmm, but what if there was no line ending at all (headerEnd was -1, meaning we hit EOF)? Then we shouldn't increment. Let me add: `if (headerEnd < text.length) lineNum++;`
+
+Actually, let me think differently. The increment should happen because we consumed the newline that ended the header line. If there's no newline (EOF), there's nothing to consume. So:
+
+```
+if (headerEnd < text.length) lineNum++;
+```
+
+This should be correct because if `headerEnd < text.length`, it means we found a `\n` or `\r\n` at that position, and we moved `i` past it, so we should count the line increment.
+
+Let me verify with the failing test cases:
+
+Test "zu viele Felder":
+If the CSV is:
+```
+a;b
+1;2
+3;4;5
+```
+
+After skipping empty lines: `lineNum = 1`, `pos = 0`
+Header scan: scans "a;b", finds `\n` at position 3. `headerEnd = 3`, `i = 4`. `lineNum` stays 1.
+With fix: `lineNum = 2` (since headerEnd=3 < text.length)
+
+Then first data record starts at i=4, `startLine = 2`. Correct.
+Second data record: after parsing "1;2", we hit `\n`, `lineNum` becomes 3. `startLine = 3`. 
+Parsing "3;4;5" - we have 3 fields, delimiter is `;`, so 3 fields vs 2 columns → error "Zeile 3".
+
+Before the fix: first record `startLine = 1`, second record `startLine = 2`, third record... wait.
+
+Hmm, let me re-trace without the fix:
+- After header: `lineNum = 1`, `i = 4` (pointing to "1")
+- First data record: `startLine = 1` (WRONG, should be 2)
+- Parse "1;2", hit `\n`: `lineNum++` → `lineNum = 2`, `i` past `\n`
+- Second data record: `startLine = 2` (WRONG, should be 3)
+- Parse "3;4;5", too many fields → error "Zeile 2" (WRONG, should be 3)
+
+But the test says the error is "Zeile 4"... so maybe the test has more lines. Let me think of a different example:
+
+Maybe:
+```
+a;b
+\n
+1;2
+3;4;5
+```
+(where \n is an empty line)
+
+After skipping empty lines: `lineNum = 1`, `pos = 0` (header is "a;b")
+Header scan: `lineNum = 1`, `i` after first `\n`
+Without fix: `lineNum` stays 1.
+- First data record (empty line): we skip it, `lineNum++` → 2
+- Second data record: `startLine = 2`, parse "1;2", hit `\n`: `lineNum++` → 3
+- Third data record: `startLine = 3`, parse "3;4;5", error "Zeile 3"
+
+Hmm still not 4. Maybe the test has:
+```
+\n\n\na;b
+1;2
+3;4;5
+```
+Three empty lines before header.
+
+After skip: `lineNum = 4`, `pos` at start of "a;b"
+Header scan: `lineNum = 4`, `i` after `\n`
+Without fix: `lineNum` stays 4.
+- First data: `startLine = 4` (WRONG, should be 5), parse "1;2", `lineNum++` → 5
+- Second data: `startLine = 5` (WRONG, should be 6), error "Zeile 5"
+
+Still not 4. Hmm.
+
+Actually maybe the test has the header on line 1, then some data lines with newlines inside quoted fields:
+```
+a,b
+"x
+y",2
+3,4,5
+```
+
+After skip: `lineNum = 1`, pos=0
+Header scan: scan "a,b", hit `\n` at some position. `lineNum = 1`, `i` after `\n`.
+Without fix: `lineNum = 1`.
+- First data: `startLine = 1`. Parse record starting with `"x\ny"` (quoted field with newline). Inside quoted field, we encounter `\n`, `lineNum++` → 2. Then hit `\n` at end of line: `lineNum++` → 3. 
+- Second data: `startLine = 3`. Parse "3,4,5" → error "Zeile 3"
+
+With fix (`lineNum++` after header): `lineNum = 2` after header.
+- First data: `startLine = 2`. Parse record with newline inside quotes: `lineNum++` → 3. Then end-of-line `\n`: `lineNum++` → 4.
+- Second data: `startLine = 4`. Error "Zeile 4".
+
+Aha! So without the fix, the error says "Zeile 3", but the test expects... hmm, the test says the actual error is "Zeile 4" which is wrong. So maybe the test expects "Zeile 3"?
+
+Wait, re-reading the failure: "falscher Fehler: Error: Zeile 4" - so the code produced "Zeile 4" but the test expected something else.
+
+So maybe the expected is "Zeile 3" and my code gives "Zeile 4"?
+
+Let me reconsider. If my current code gives "Zeile 4" for that example, then without the fix, `lineNum` after header is 1.
+- First data: startLine=1. Parse `"x\ny",2`. Inside quotes: encounter `\n`, `lineNum++` → 2. Hit `\n` at end: `lineNum++` → 3.
+- Second data: startLine=3. Parse "3,4,5". Error "Zeile 3".
+
+That gives 3, not 4. So my example doesn't match.
+
+Let me try another example where the output is "Zeile 4":
+```
+a;b
+"x
+y
+z",1;2
+3;4;5
+```
+
+Without fix: after header, `lineNum = 1`.
+- First data: startLine=1. Parse `"x\ny\nz";1;2`. Two newlines inside quotes: `lineNum++` twice → `lineNum = 3`. End of line `\n`: `lineNum++` → 4.
+- Second data: startLine=4. Parse "3;4;5" → 3 fields > 2 cols → error "Zeile 4".
+
+The test expects... what? Maybe "Zeile 3"? Because the record "3;4;5" is on line 3? No, let's count:
+Line 1: `a;b`
+Line 2: `"x`
+Line 3: `y`
+Line 4: `z",1;2`
+Line 5: `3;4;5`
+
+Wait no. The `\n` characters inside the quoted field are part of line 2 in terms of... no. The spec says "Zeilenenden sind \n, \r\n oder \r". So line numbers count ALL newlines, including those inside quoted fields.
+
+So:
+Line 1: `a;b`
+Line 2: `"x` (this is line 2 because there's a `\n` after `a;b`)
+Line 3: `y`
+Line 4: `z",1;2`
+Line 5: `3;4;5`
+
+The record `3;4;5` starts on line 5. So the expected error should be "Zeile 5"?
+
+Hmm, but the test says the actual error is "Zeile 4". So the test expects "Zeile 5" and we're giving "Zeile 4"?
+
+Wait, I'm confusing myself. Let me re-read the test failure message:
+"falscher Fehler: Error: Zeile 4"
+
+This means the test FAILED because the error message was "Zeile 4" but it should have been something else. The test expects the correct line number.
+
+OK let me think about this differently. The spec says: "N ist die Zeile im Text (ab 1, leere Zeilen und Umbrüche in Feldern mitgezählt), in der der Datensatz beginnt."
+
+So N is the physical line number in the text where the record starts. A "line" is delimited by `\n`, `\r\n`, or `\r`. Newlines inside quoted fields still count as line separators for numbering purposes.
+
+So for:
+```
+a;b\n"x\ny\nz",1;2\n3;4;5
+```
+
+Line 1: `a;b`
+Line 2: `"x`
+Line 3: `y`
+Line 4: `z",1;2`
+Line 5: `3;4;5`
+
+The second record (starting with `3;4;5`) begins on line 5. The error should say "Zeile 5".
+
+Now with my current code (no fix):
+- After header scan: `lineNum = 1`, `i` is at start of `"x`
+- First record: `startLine = 1` (should be 2!) 
+  - Parse `"x\ny\nz"`: encounter 2 `\n` inside quotes, `lineNum++` twice → 3. Then hit `\n` after `;2`: `lineNum++` → 4.
+- Second record: `startLine = 4` (should be 5!) → error "Zeile 4"
+
+The correct answer is "Zeile 5", but we produce "Zeile 4". Off by 1. This confirms: after the header, we need `lineNum++`.
+
+With fix (`lineNum++` after header): `lineNum = 2`.
+- First record: `startLine = 2` (correct!)
+  - Parse `"x\ny\nz",1;2`: encounter 2 `\n` inside quotes, `lineNum++` twice → 4. Then hit `\n`: `lineNum++` → 5.
+- Second record: `startLine = 5` (correct!) → error "Zeile 5" ✓
+
+Now for "offenes Anfuehrungszeichen":
+```
+a,b\n"unclosed
+```
+or maybe:
+```
+a,b\n"unclosed\n
+```
+
+Without fix: after header, `lineNum = 1`.
+- First data: `startLine = 1` (should be 2). Parse `"unclosed`, hit `\n` inside quotes? No wait, if the quote is unclosed, the parser reaches end of text in state 1 (quoted). So `unclosed = true`, error "Zeile 1". 
+
+But the test says we produce "Zeile 2". So maybe the example is:
+```
+a,b
+1,x
+"unclosed
+```
+
+Without fix: after header, `lineNum = 1`.
+- First data: `startLine = 1`. Parse "1,x", hit `\n`: `lineNum++` → 2.
+- Second data: `startLine = 2`. Parse `"unclosed`, reach EOF in state 1. Unclosed! Error "Zeile 2".
+
+The correct answer should be "Zeile 3" (the unclosed record starts on line 3). With fix: after header `lineNum = 2`.
+- First data: `startLine = 2` (correct). Parse "1,x", `lineNum++` → 3.
+- Second data: `startLine = 3` (correct). Error "Zeile 3". ✓
+
+Great, so the fix is confirmed: add `lineNum++` after the header scan (when we moved past a line ending).
+
+Now let me also double check the initial empty-line skipping. If there are empty lines before the header:
+```
+\n\na;b\n1;2
+```
+- Skip empty lines: encounter `\n` (empty line 1), `lineNum++` → 2, `pos` advances. Encounter `\n` (empty line 2), `lineNum++` → 3, `pos` advances. Now `pos` is at `a;b`.
+- `lineNum = 3` (correct, header is on line 3).
+- Header scan: scan "a;b", hit `\n`. `lineNum` stays 3.
+- With fix: `lineNum++` → 4.
+- First data: `startLine = 4`. Parse "1;2". Correct! (line 4 is `1;2`)
+
+Now, what about the edge case where there's no line ending after the header (just EOF)? Then `headerEnd === text.length` and `headerEnd < text.length` is false, so we don't increment. And `i === text.length`, so the data loop doesn't execute. Correct.
+
+What about if the header ends at EOF but there's a `\n`? Like `a;b\n` with nothing after. Then `headerEnd` = position of `\n`, `i` = `headerEnd + 1` = text.length. `lineNum++`. Data loop: `i >= text.length`, exit. Return `[]`. Correct.
+
+Let me also verify: what about the case where after the header, the very next thing is another newline (empty line)? Like `a;b\n\n1;2`. After header: `lineNum = 2` (with fix). Then the data loop: first iteration sees `\n`, skips it, `lineNum++` → 3. Second iteration: `startLine = 3`, parse "1;2". Correct (line 3 is `1;2`).
+
+I think the fix is solid. Let me write the complete corrected code.
+
+One more thing to check: the `splitFields` function for the header. If the header itself contains newlines inside quoted fields, `splitFields` won't work because it operates on the raw text between `pos` and `headerEnd`. But wait, `headerEnd` is the position of the `\n` that ends the header record. If the header has `"a\nb";c`, then the header text spans multiple lines, and `headerEnd` is the `\n` after `c`. So `headerText` = `"a\nb";c`. My `splitFields` function handles quoted fields correctly (it tracks state), so it should work.
+
+Actually wait, `splitFields` handles `\n` inside quotes as a regular character (it just appends it to `field`). And it handles the delimiter correctly. So for `"a\nb";c` with `;` delimiter, it would produce `["a\nb", "c"]`. The column name would be `"a\nb"` which after trim would be `"a\nb"` (trim only removes whitespace from ends). That seems fine per the spec.
+
+OK, I'm confident the fix is just adding `lineNum++` after the header scan when a line ending was found. Let me write the final code.

@@ -1,0 +1,6 @@
+{"engine": "Ollama", "runde": "1. Anfrage, 21.000 Tokens neu", "ttft_s": 157.3, "gesamt_s": 180.2, "usage": {"input_tokens": 20985, "output_tokens": 490, "cache_read_input_tokens": 0}}
+{"engine": "Ollama", "runde": "kurze Folgefrage", "ttft_s": 4.9, "gesamt_s": 9.0, "usage": {"input_tokens": 523, "output_tokens": 124, "cache_read_input_tokens": 20980}}
+{"engine": "Ollama", "runde": "Folgefrage mit 2.300 Tokens neuem Text", "ttft_s": 18.9, "gesamt_s": 26.7, "usage": {"input_tokens": 2279, "output_tokens": 211, "cache_read_input_tokens": 21627}}
+{"engine": "Strata", "runde": "1. Anfrage, 21.000 Tokens neu", "ttft_s": 178.3, "gesamt_s": 241.4, "usage": {"input_tokens": 1, "output_tokens": 422, "cache_creation_input_tokens": 21026, "cache_read_input_tokens": 0}}
+{"engine": "Strata", "runde": "kurze Folgefrage", "ttft_s": 3.2, "gesamt_s": 16.4, "usage": {"input_tokens": 1, "output_tokens": 94, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 21448}}
+{"engine": "Strata", "runde": "Folgefrage mit 2.300 Tokens neuem Text", "ttft_s": 24.9, "gesamt_s": 50.6, "usage": {"input_tokens": 1, "output_tokens": 174, "cache_creation_input_tokens": 2278, "cache_read_input_tokens": 21572}}

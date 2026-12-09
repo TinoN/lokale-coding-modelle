@@ -1,0 +1,1200 @@
+We need to write a CSV parser in TypeScript, runnable directly in Node 26 (which supports type stripping natively). So we can use type annotations, interfaces, etc., but no enums, namespaces, parameter properties.
+
+Let me carefully design.
+
+Requirements:
+
+1. `parseCsv(text: string): Record<string, string>[]`
+2. First non-empty line is the header. Column names are trimmed, values are not.
+3. Delimiter is the character among `;`, `,`, `\t` that occurs most frequently in the header outside of quotes. On tie: order `;`, `,`, `\t`.
+
+Hmm — "Trennzeichen ist das Zeichen aus `;`, `,` und Tabulator, das in der Kopfzeile außerhalb von Anführungszeichen am häufigsten vorkommt." So we count occurrences outside quotes in the header line. Note: if no delimiter found? Then... probably every header name becomes the whole line, one column. We need to handle: if all counts are 0, then... ambiguous. Let's pick `;`? Hmm. Actually, with no delimiter, the row would be a single field. Perhaps fall back to... The spec doesn't say. Let's pick the first in priority order with... hmm, if all counts are zero, choosing `,` vs `;` doesn't matter for a header with no delimiters — it would matter for data rows. Let's just default to `,`? Actually to be consistent: if max count is 0, choose... Hmm. I'll default to `,`. Hmm, but which is more likely expected? Let me think: the test might include a header with only one column. Then data rows also single column, no delimiters. Choice doesn't matter unless data rows contain delimiters. I'll pick `,` as a sensible default. Actually wait — maybe safer to pick the one that yields correct parse... can't know. Let's just document: if none occurs, default `,`.
+
+Hmm, but careful: counting occurrences in the header "outside of quotes" — need to parse the header line respecting quotes. But header line could contain quoted fields with newlines? Possibly. Hmm. The header is "die erste nicht leere Zeile". Counting in the header line — I'd count delimiters outside quotes within that line only (a line, not including multi-line fields). Simpler: count in the header line text, tracking quote state within that line. Let me do that.
+
+Actually, more robust: we could count on the header line only, ignoring quotes that span... Let's just track quote state within the line.
+
+4. Quoted fields: a field beginning with `"` may contain delimiters and newlines; `""` is an escaped quote. Newlines in the field stay unchanged. In fields not beginning with `"`, `"` is a normal character.
+
+So quoting rule: only if the field starts with `"`. Note: this means a field like ` "abc"` (leading space) is not quoted. Also a field like `"abc"def`? Under standard RFC4180 that's an error or literal. Here: field begins with `"`, so it's quoted; we parse until closing `"`, then... after the closing quote, there's `def` and then a delimiter presumably. Hmm. Standard: after closing quote, next char should be delimiter or newline; if something else, behavior varies. Let's be lenient: after closing quote, we continue reading; append remaining characters until delimiter or line end? Or throw? The spec says only two errors: too many fields, unclosed quote. So be lenient. Let's handle: after a closing quote, keep reading characters; if we hit a delimiter, end the field; if we hit line end, end the field. If we hit a `"` after closing quote, treat it as start of a new quoted section (allowing `"a""b"` patterns... actually within quoted, `""` is escape; after closing quote a `"` — lenient: treat as reopening quotes). Hmm, simplest: implement a scanner.
+
+Let me write a tokenizer over the whole text with a position pointer, which handles records.
+
+Approach: I'll write a character-scanner:
+
+- Strip BOM at start.
+- Tokenize the entire text into records: each record is an array of field strings, plus the starting line number.
+
+But we need the header first to determine delimiter, and delimiter depends on header parsing. So: parse header first (line-based, with quote awareness for counting), then tokenize the rest with the determined delimiter.
+
+But careful: header line might be part of a record with an embedded newline? Edge case; ignore. Actually "Die erste nicht leere Zeile ist die Kopfzeile." So header = first non-empty line.
+
+Plan:
+
+Step 1: Remove BOM.
+
+Step 2: Tokenize the whole text into records using delimiter. But delimiter needs header first. Alternative: tokenize the first non-empty line for header (using a scan that stops at line end, but respects quotes... but if the header field is quoted and contains a newline, then the record continues). Hmm, edge case. Let's keep it simple but reasonable:
+
+- Scan the text for the first line (up to `\n`/`\r\n`/`\r`) that is non-empty (non-empty meaning after... "Zeilen ganz ohne Zeichen werden übersprungen" — lines with no characters at all are skipped. So a line with only spaces? That's not "ganz ohne Zeichen", it has characters. Hmm, but then it would be the header with a single empty-ish column name trimmed to ''. That seems weird. Let's define: a line is skipped if it has zero characters (length 0). Hmm, but a line containing only spaces would then be the header with column name ''. Hmm.
+
+Actually maybe better: skip lines that are empty (length 0). I'll consider a line "empty" if its length is 0. Hmm, but what about a line consisting of a single `;`? That has 2 empty fields. Whatever.
+
+Hmm, but the phrase "Zeilen ganz ohne Zeichen werden übersprungen" — literally "lines completely without characters are skipped". So length 0 → skip. I'll go with that. But maybe safer to also treat whitespace-only lines as empty? The phrase "ganz ohne Zeichen" strongly implies literally empty. Go with length 0.
+
+Hmm, wait. Consider trailing newline at end of file: last "line" after the final `\n` is empty string → skipped. Good.
+
+Step 3: Determine delimiter from header line: count `;`, `,`, `\t` outside quotes.
+
+Step 4: Parse records from the beginning of the text (or from the header start). Actually simpler: re-parse the whole text with the determined delimiter, and the first record is the header. But then the header record might differ from the "first non-empty line" if the header field spans multiple lines... edge case, ignore. Actually, using the full tokenizer for the header is cleaner and handles quoted headers containing the delimiter.
+
+But careful: the tokenizer would treat an empty line... In the tokenizer, an empty line at record start produces a record with one empty field, which we then skip ("Zeilen ganz ohne Zeichen werden übersprungen"). Good — consistent.
+
+But there's a subtlety: if a data row is `""` (a single empty quoted field), that's a record with one field `''`, and it's not an empty line, so it's kept. Good. Our skip rule: skip only if the raw line had zero characters. In the tokenizer, we can check: if the record consists of exactly one field which is empty AND the record was not quoted... Let's track for each record whether the line was empty: at record start, check if next chars are a line terminator or EOF. Hmm, but what if the record is `""` alone on a line? Then the line has characters `""`, not empty, so keep. The check: after skipping... Let me just record for each record: `emptyLine = true` if the record start position is immediately followed by a line break or end of text (i.e., zero characters in the line). Careful with `\r\n`.
+
+Hmm, but there's a catch: if a quoted field contains a newline, then that record spans lines; the "start" check works fine.
+
+Alternatively: since a record that spans an empty line — can that happen? Only if quoted field contains blank lines, e.g. `"a\n\nb"`. Then the record start line isn't empty. Fine.
+
+So plan:
+
+```
+function tokenize(text, delim): {fields: string[], startLine: number, emptyLine: boolean}[]
+```
+
+Line counting: N is the line in the text (1-based) where the record starts, counting empty lines and newlines within quoted fields. So line numbers = 1 + number of line breaks before the record's start position. We can track line numbers during scanning.
+
+Let me write the scanner:
+
+```ts
+interface RawRecord {
+  fields: string[];
+  line: number;      // starting line, 1-based
+  empty: boolean;    // line has no characters at all
+}
+```
+
+Scanner:
+
+```ts
+let pos = 0, line = 1;
+const records: RawRecord[] = [];
+const n = text.length;
+while (pos < n) {
+  const startLine = line;
+  // detect empty line: if text[pos] is \n or \r -> empty line
+  let empty = false;
+  if (text[pos] === '\n' || text[pos] === '\r') {
+    empty = true;
+    // consume the line break
+    pos = consumeLineBreak(pos); line++;
+    records.push({fields: [], line: startLine, empty: true});
+    continue;
+  }
+  const fields: string[] = [];
+  let field = '';
+  let i = pos;
+  // parse fields
+  let fieldStart = i;
+  ...
+}
+```
+
+Let me write a cleaner loop.
+
+```ts
+while (pos < n) {
+  const startLine = line;
+  if (isBreakAt(pos)) { // empty line
+    const nl = lineBreakLength(text, pos);
+    pos += nl; line += 1;
+    records.push({ fields: [], line: startLine, empty: true });
+    continue;
+  }
+  const fields: string[] = [];
+  while (true) {
+    // parse one field starting at pos
+    const res = readField(text, pos, delim);
+    // res: {value, end, closed: boolean (ended at delimiter or break or EOF), quoteStarted}
+    fields.push(res.value);
+    pos = res.end;
+    if (res.terminator === 'eof') break;
+    if (res.terminator === 'break') { pos advanced past break; line++; break outer; }
+    // delimiter: pos = res.end + 1
+    pos = res.end + 1;
+    if (pos >= n) { /* trailing delimiter -> EOF: fields already pushed */ break; }
+  }
+}
+```
+
+Careful: after a delimiter at end of text (e.g., `"a;b;\n"`? no). e.g. text `"a,b,"` with no trailing newline: after the last delimiter, pos === n, so the field loop should end and we push an empty final field? We already pushed the field before the delimiter (the empty field is the last one). Hmm, let me re-check: fields = ['a'], pos at index of last `,` → res.value = '' ... wait.
+
+Let me redo: The loop reads a field at current pos. For "a,b,": pos=0 reads 'a' ends at index1 with terminator delim → push 'a', pos=2. Read field at pos=2: value 'b', end index 3, terminator delim → push 'b', pos=4. pos=4 < n(=4)? n=4, pos=4 → while pos<n fails, we exit outer loop and push record ['a','b']. But CSV "a,b," should be 3 fields: 'a','b',''. Hmm. So after reading a field terminated by a delimiter, if pos === n we should push an empty field and finish. Let me restructure:
+
+```
+for(;;) {
+  read field
+  if terminator === delim: push value; pos = end+1; if (pos === n) { push '' ; break; } continue;
+  else (break or eof): push value; break;
+}
+```
+
+Wait but that pushes an extra '' when text ends with delimiter. Correct behavior: "a,b," → fields a, b, ''. Yes.
+
+Hmm, but what about "a,b,\n" → fields a, b, '' and then newline ends record. Good.
+
+Now readField:
+
+```
+function readField(text, pos, delim): {value: string, end: number, terminator: 'eof'|'break'|'delim'}
+```
+
+Cases:
+- If text[pos] === '"': quoted field. Scan from pos+1: 
+  - `""` → literal `"`, continue.
+  - `"` → closing quote; then look at next char: if it's delim → terminator delim, end = index of closing quote... careful: end should be position where scanning stopped. Let's define end as the index after the field content for the delimiter/eof case, and for break case the index of the break.
+
+Let me define: returns `value`, `end` = index of the character that terminated the field (the delimiter, or the start of the line break, or n for EOF), and `terminator`. Then caller: if delim → pos = end + 1 (unless end+1 === n handled); if break/eof → pos = end (then if break, consume line break and increment line).
+
+Quoted scanning:
+```
+let i = pos + 1;
+let value = '';
+let closed = false;
+while (i < n) {
+  const c = text[i];
+  if (c === '"') {
+    if (text[i+1] === '"') { value += '"'; i += 2; continue; }
+    // closing quote
+    closed = true; i++; break;
+  }
+  if (c === delim) { /* keep reading? */ }
+  value += c; i++;
+}
+```
+Per the lenient spec: after closing quote, if there's trailing junk before the delimiter... Standard lenient approach (like Python's csv with strict=False? no). Let's handle: after closing quote, continue scanning for delimiter or line end; any characters encountered (including `"`) are appended literally? Hmm, that could produce weird results. Let me think about what's reasonable and unlikely to be tested.
+
+Common approach: after closing quote, skip to next delimiter/newline; if a non-delimiter char follows the closing quote, just append it as part of the value (lenient). E.g. `"abc"xyz` → value `abcxyz`. That's what many lenient parsers do (papaparse in non-strict mode does something like that). I'll do that: after closing quote, continue scanning; on delim → terminator delim; on line break → terminator break (and consume line break); on `"` → hmm. If we see a `"` right after the closing quote, we could treat it as reopening a quoted section: `"a""b"` — with strict RFC parsing: `"a""b"` is a single quoted field with content `a"b` (since after `"a"` the `""` is an escaped quote, then `b"` opens... unterminated). Ugh.
+
+Simplest and most predictable: treat everything after the opening quote up to the closing quote as content, handling `""`. After the closing quote, scan forward: if next char is a delimiter → end field at that delimiter. If next char is a line break or EOF → end field. Otherwise (any other char) → we're in "junk" mode: append characters until delimiter/linebreak/EOF. Should we handle `""` in junk mode? Let's just treat `"` in junk mode as a literal character. Hmm, but that would make `"a""b"` = `a"b`? Let's trace: opening at 0, i=1: 'a' → value 'a'. i=2: '"' and text[3] === '"' → value 'a"', i=4. i=4: 'b' → value 'a"b'. i=5: '"' and text[6] undefined → closing quote, closed=true, i=6, break. Then junk scan from 6: pos=6 = n → EOF. Value `a"b`. Good.
+
+Another: `"a"x,y` — value: opening, 'a', closing at index 2, then junk scan from 3: 'x' appended → 'ax'; then ',' delim → terminator delim. Value 'ax'. Reasonable.
+
+OK. But maybe simpler alternative: after the closing quote, immediately require delimiter/break, and if there's junk, treat junk as literal. Same thing. Fine.
+
+- Unclosed quote: if we reach EOF while scanning a quoted field without a closing quote → throw Error with `Zeile N`. Hmm, but the requirement says: "Hat eine Zeile zu viele Felder oder wird ein Anführungszeichen nicht geschlossen, wird ein `Error` geworfen." So unclosed quote → error. But note: if we scan to EOF and hit a line break inside quotes... In quoted mode, line breaks are allowed (they stay). So an unclosed quote means reaching EOF (end of text) with no closing quote. Yes.
+
+But careful: unterminated quote at EOF — is that an error? Yes: "wird ein Anführungszeichen nicht geschlossen" → Error.
+
+Also: what if a quoted field's opening quote is the last char: `"` alone → unclosed → error.
+
+Hmm, but there's a subtlety: when we throw, we throw during tokenization. But the delimiter detection happens first. Should we tokenize the whole text before knowing the delimiter? No — we determine delimiter from the header line first, then tokenize everything. But the header line detection: we need to scan the first non-empty line respecting quotes for counting. Let me do a simple count over the first non-empty line:
+
+```
+function countDelims(line: string): Record<delim, count>
+  let inQuotes = false;
+  for each char: if c === '"' { if inQuotes && next === '"' skip 2 else inQuotes = !inQuotes }
+  else if (!inQuotes && (c is one of ;, , tab)) counts[c]++
+```
+
+Hmm but "das in der Kopfzeile außerhalb von Anführungszeichen am häufigsten vorkommt" — yes, count occurrences outside quotes. If the header line ends inside a quote (multi-line quoted header field), then the rest of the line is "inside quotes" so counts are low. Fine, edge case.
+
+Actually wait: should quote-state tracking also handle `""` escapes? Yes, natural.
+
+Then choose the delimiter with max count; ties by order `;`, `,`, `\t`. If max is 0 → default. Which default? Let's think again... If the header has one column with no delimiter, e.g. `name\nAlice\nBob`, then no delimiter matters. Default choice arbitrary. I'll pick `,`? or `;`? Hmm. Since the priority order is `;` first, maybe default to `;` for consistency with "tie → first in order". With all counts zero, all are tied, so by the tie rule the first in order `;` wins. That's a defensible reading! Great — implement it as: pick max by count with tie-break order; if all zero, all tied → `;`. That's elegant and consistent with the stated tie rule.
+
+Now, the header: "Die erste nicht leere Zeile ist die Kopfzeile." So after determining the delimiter, we tokenize everything and take the first non-empty record as the header. But wait: the header line and the tokenizer's first record — if the first record spans lines... For the header we should use the first record from the tokenizer (which is the first non-empty line unless a quoted field spans lines starting there). Consistent enough.
+
+But careful: if the header record is empty line... we skip empty lines. The first record overall could be an empty line if the file starts with a newline; we skip it.
+
+Now "Ohne Kopfzeile ist das Ergebnis `[]`" — if the text is empty or only empty lines → `[]`.
+
+Header names: trimmed (`trim()`), values not trimmed.
+
+Duplicate names: `name`, `name_2`, `name_3`. So for the k-th occurrence (k>=2), name + '_' + k. But what if `name_2` also exists already as an original column? Spec doesn't say; keep simple: just append index.
+
+Hmm, careful: should we dedupe against existing names? E.g. columns `name`, `name`, `name_2`. Then duplicates: first `name`, second → `name_2`, third `name_2` → conflict? Spec says just append. Keep simple.
+
+Empty header names? Trimmed to `''`. Keep as `''` key. Duplicate empties would become `''`, `_2`... whatever. Hmm, maybe dedupe: if name is '', then `name_2` = `_2`. Fine.
+
+Now row building: for each data record (after header), build an object with keys = header names, values = fields. If record has fewer fields → pad with ''. If more fields → throw Error containing `Zeile N` where N is the record's start line.
+
+Wait: "Hat eine Zeile zu viele Felder" — a line with too many fields → error. So a record with more fields than header columns throws.
+
+Also what about a data record that has more fields... yes error. What about the header itself? The header defines columns so no.
+
+Error messages: must contain `Zeile N`. E.g. `Zeile 3: zu viele Felder (erwartet 2, gefunden 3)` and `Zeile 2: nicht geschlossenes Anführungszeichen`. Should the message contain "Zeile N" exactly — yes.
+
+Now, line counting: "N ist die Zeile im Text (ab 1, leere Zeilen und Umbrüche in Feldern mitgezählt), in der der Datensatz beginnt." So count all lines including empty ones and newlines inside quoted fields. Our scanner increments `line` on each line break consumed, including inside quoted fields (we must count those). Let's make sure: in readField for quoted, we need to count newlines. Let me return the count of line breaks consumed, or handle line tracking at the caller by scanning the field text.
+
+Simpler: after reading a field, compute the number of line breaks in the consumed region and add to line. Let's have readField return `end` and also we can compute line increments by scanning text.slice(prevPos, end) for `\n` and `\r\n`. Since we already have the substring, counting is easy. Let me just do: a helper `countBreaks(text, from, to)`.
+
+Careful with `\r\n` counting as one: count `\n` occurrences plus `\r` not followed by `\n`. So: iterate.
+
+Actually simpler: for `\r\n` we count 1. Implementation:
+
+```
+let count = 0;
+for (let i = from; i < to; i++) {
+  const c = text[i];
+  if (c === '\n') count++;
+  else if (c === '\r' && text[i+1] !== '\n') count++;
+}
+```
+Hmm, for `\r\n`: the `\r` is followed by `\n`, so not counted; `\n` counted → 1. Good. For lone `\r` → 1. Good. For `\r\n\r` → 2. Good.
+
+Now, an important consideration: when throwing errors, the line number should be the record's starting line, not where the error occurs. For unclosed quote: the record start line. We track `startLine` at record start. Good.
+
+But wait: the tokenizer might throw during tokenization, before we know which record is a data record. That's fine — we throw immediately with that record's start line.
+
+But another subtlety: if an unclosed quote appears in the header itself... it would throw with the header's line. Fine.
+
+Another consideration: should tokenization be lazy (parse records one at a time) to avoid errors from trailing junk? No, we can tokenize all at once and then process. But we need the delimiter from the header first. So: 
+1. Strip BOM.
+2. Find header line index and count delimiters → choose delim.
+3. Tokenize whole text with delim → records.
+4. First non-empty record = header; rest = data.
+
+But careful: step 2 requires finding the first non-empty line. If the text has no non-empty line → return []. Actually if there's no non-empty line → return [] (no header). Good, avoid tokenizing.
+
+Hmm, but if the first non-empty line is inside... whatever.
+
+Alternatively, tokenize the header region first. Simpler: do step 2 with a simple line scan, then full tokenize.
+
+Let's also handle the "too many fields" check: it applies to data records. Also possibly the check should consider... Let me consider the case where a data record has exactly the same count → fine.
+
+Now let me also think about whether an empty record line in the middle should be skipped: yes, "Zeilen ganz ohne Zeichen werden übersprungen" → skip records flagged empty.
+
+Edge: a line with only `\r\n` → empty → skip. A line with spaces only → not empty → parsed as record with one field of spaces → header? If header, column name trims to ''. If data with 1 column... if header has 1 column and this record has 1 field → value = spaces (not trimmed). OK.
+
+Hmm, one concern: what if the header has 3 columns and a data line is a single space? Then it has 1 field < 3 → pad to '' . Fine.
+
+Now let's write the code.
+
+```ts
+export interface CsvParseOptions {} // not needed
+```
+
+Keep it minimal but clean.
+
+```ts
+type Delimiter = ";" | "," | "\t";
+
+const DELIMITERS: readonly Delimiter[] = [";", ",", "\t"] as const;
+
+interface RawRecord {
+  fields: string[];
+  line: number;
+  empty: boolean;
+}
+
+interface FieldRead {
+  value: string;
+  end: number;
+  terminatedBy: "eof" | "break" | "delim";
+}
+```
+
+Functions:
+
+```ts
+function isLineBreak(text: string, index: number): boolean {
+  const c = text[index];
+  return c === "\n" || c === "\r";
+}
+
+function lineBreakLength(text: string, index: number): number {
+  if (text[index] === "\r" && text[index + 1] === "\n") return 2;
+  return 1;
+}
+
+function countLineBreaks(text: string, from: number, to: number): number { ... }
+```
+
+Header detection:
+
+```ts
+function firstNonEmptyLine(text: string): { line: string; start: number } | undefined {
+  let start = 0;
+  while (start <= text.length) {
+    const end = nextLineBreak(text, start); // index of \n or \r, or text.length
+    const line = text.slice(start, end);
+    if (line.length > 0) return { line, start };
+    if (end >= text.length) return undefined;
+    start = end + lineBreakLength(text, end);
+  }
+  return undefined;
+}
+```
+
+Hmm careful with the loop. Let's write:
+
+```ts
+function findHeaderLine(text: string): { line: string; start: number } | null {
+  let start = 0;
+  const length = text.length;
+  while (start < length) {
+    let end = start;
+    while (end < length && !isLineBreak(text, end)) end++;
+    if (text.slice(start, end).length > 0) return { line: text.slice(start, end), start };
+    start = end + lineBreakLength(text, end);  // careful when end === length: lineBreakLength returns 1 for index length → text[index] undefined → returns 1 → start = length+1 > length → loop ends. OK but let's guard.
+  }
+  return null;
+}
+```
+
+When end === length: line is empty (we got here because line was empty... wait if start<length and no break until end=length, then line = text.slice(start,length) which could be non-empty → returned. If it's empty, then start === length which contradicts start<length. So when end===length, line is non-empty. Good.
+
+Wait: if start < length and all chars until end=length, the slice has length length-start > 0 → non-empty → return. So we never reach `start = end + ...` with end===length. 
+
+Delimiter counting:
+
+```ts
+function detectDelimiter(headerLine: string): string {
+  const counts = new Map<string, number>();
+  for (const d of DELIMITERS) counts.set(d, 0);
+  let inQuotes = false;
+  for (let i = 0; i < headerLine.length; i++) {
+    const c = headerLine[i];
+    if (c === '"') {
+      if (inQuotes && headerLine[i+1] === '"') { i++; continue; }
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && counts.has(c)) counts.set(c, (counts.get(c)!) + 1);
+  }
+  let best: string = DELIMITERS[0];
+  let bestCount = -1;
+  for (const d of DELIMITERS) {
+    const c = counts.get(d)!;
+    if (c > bestCount) { bestCount = c; best = d; }
+  }
+  return best;
+}
+```
+
+Note `!` non-null assertions — type stripping removes them, fine. Actually with Node's type stripping, `!` is removed? Non-null assertion `!` is a type-level syntax that's erasable. Yes, amaro/swc strips it. Fine. But to be safe with "nur entfernbare Typ-Syntax", `!` is erasable syntax. It's fine. But maybe avoid for clarity; use a Record and index with a fallback.
+
+Let me use plain object: `const counts: Record<string, number> = {"\t":0, ",":0, ";":0}`. Then `counts[c] ?? 0`.
+
+Tokenizer:
+
+```ts
+function tokenize(text: string, delimiter: string): RawRecord[] {
+  const records: RawRecord[] = [];
+  const length = text.length;
+  let pos = 0;
+  let line = 1;
+  while (pos < length) {
+    const startLine = line;
+    if (isLineBreak(text, pos)) {
+      pos += lineBreakLength(text, pos);
+      line++;
+      records.push({ fields: [], line: startLine, empty: true });
+      continue;
+    }
+    const fields: string[] = [];
+    for (;;) {
+      const field = readField(text, pos, delimiter);
+      fields.push(field.value);
+      if (field.terminatedBy === "delim") {
+        pos = field.end + 1;
+        if (pos === length) { fields.push(""); break; }
+        continue;
+      }
+      // eof or break
+      line += countLineBreaks(text, pos, field.end);
+      pos = field.terminatedBy === "break" ? field.end + lineBreakLength(text, field.end) : field.end;
+      break;
+    }
+    records.push({ fields, line: startLine, empty: false });
+  }
+  return records;
+}
+```
+
+Wait: when terminator is "break", `field.end` is the index of the line break character. We set pos = end + breakLength, and line += count of breaks in [pos_before, end). Actually countLineBreaks(text, recordFieldStart, field.end) — but I need the field's start, not pos which is still the field start at that moment. Yes pos is still the field start. Good. Actually careful: for the "delim" branch, pos gets updated; for break/eof branch, pos is unchanged (still field start). Good.
+
+readField:
+
+```ts
+function readField(text: string, start: number, delimiter: string): FieldRead {
+  const length = text.length;
+  if (text[start] !== '"') {
+    let i = start;
+    while (i < length) {
+      const c = text[i];
+      if (c === delimiter || c === "\n" || c === "\r") {
+        return { value: text.slice(start, i), end: i, terminatedBy: c === delimiter ? "delim" : "break" };
+      }
+      i++;
+    }
+    return { value: text.slice(start), end: length, terminatedBy: "eof" };
+  }
+  // quoted
+  let i = start + 1;
+  let value = "";
+  let closed = false;
+  while (i < length) {
+    const c = text[i];
+    if (c === '"') {
+      if (text[i+1] === '"') { value += '"'; i += 2; continue; }
+      closed = true; i++; break;
+    }
+    value += c; i++;
+  }
+  if (!closed) {
+    throw new Error(`Zeile ${...}: nicht geschlossenes Anführungszeichen`);
+  }
+  ...
+}
+```
+
+Problem: readField doesn't know the record's start line for the error message. Options: pass `line` into readField, or catch the error and re-throw with proper line. Let's pass the start line as a parameter to readField, or have readField throw a special marker. Simplest: pass `line` (record start line) into readField.
+
+Actually cleaner: have the tokenizer handle the "unclosed" detection. Let readField return `{ value, end, terminatedBy, unclosed: boolean }` and the tokenizer throws with the record's startLine. But we need readField to return a sane end when unclosed: end = length, terminatedBy = 'eof', unclosed = true. Then tokenizer throws `new Error('Zeile ' + startLine + ': ...')`.
+
+Let's do that.
+
+After closing quote (lenient tail):
+
+```
+  // i is index right after closing quote
+  let j = i;
+  while (j < length) {
+    const c = text[j];
+    if (c === delimiter) return { value, end: j, terminatedBy: 'delim', unclosed: false };
+    if (c === '\n' || c === '\r') return { value, end: j, terminatedBy: 'break', unclosed: false };
+    value += c;   // lenient: trailing characters after closing quote
+    j++;
+  }
+  return { value, end: length, terminatedBy: 'eof', unclosed: false };
+```
+
+Hmm, wait. But there's a subtlety: is that lenient tail desirable? Consider `"a" ""` ... whatever. I think it's fine.
+
+Hmm, but consider a common pattern where a quoted field is followed immediately by nothing. Fine.
+
+But one more consideration: what about a quoted field followed by whitespace then delimiter, e.g. `"a" ,b`? With our lenient tail, value = `a ` (with space). Some parsers trim. Spec doesn't mention. Fine.
+
+Now performance: string concatenation with `+=` char by char is O(n) amortized in V8 for ropes; acceptable. But better: use slice-based accumulation. Let's do a small optimization: track `lastPlain` index and push slices.
+
+```
+let value = '';
+let segStart = start + 1;
+...
+if (c === '"' && next !== '"') { value += text.slice(segStart, i); ... }
+```
+Let me implement with segments:
+
+```
+let value = "";
+let chunkStart = start + 1;
+let i = start + 1;
+while (i < length) {
+  const c = text[i];
+  if (c === '"') {
+    if (text[i + 1] === '"') {
+      value += text.slice(chunkStart, i) + '"';
+      chunkStart = i + 2;
+      i += 2;
+      continue;
+    }
+    value += text.slice(chunkStart, i);
+    closed = true;
+    i += 1;
+    break;
+  }
+  i++;
+}
+if (!closed) { return { value: value + text.slice(chunkStart), end: length, terminatedBy: 'eof', unclosed: true }; }
+// tail
+let j = i;
+chunkStart = i; // we can reuse
+while (j < length) { ... if delim/break: value += text.slice(chunkStart, j); return ...; j++ }
+value += text.slice(chunkStart);
+return { value, end: length, terminatedBy: 'eof', unclosed: false };
+```
+
+Good, that's efficient.
+
+For the unquoted field, just slice — no per-char building.
+
+Now the main function:
+
+```ts
+export function parseCsv(text: string): Record<string, string>[] {
+  const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const headerLine = findHeaderLine(source);
+  if (headerLine === null) return [];
+  const delimiter = detectDelimiter(headerLine.line);
+  const records = tokenize(source, delimiter);
+  let headerRecordIndex = -1;
+  for (let i = 0; i < records.length; i++) {
+    if (!records[i].empty) { headerRecordIndex = i; break; }
+  }
+  if (headerRecordIndex === -1) return [];
+  const header = records[headerRecordIndex];
+  const names = header.fields.map(uniqueName);  // dedupe
+  const rows: Record<string, string>[] = [];
+  for (let i = headerRecordIndex + 1; i < records.length; i++) {
+    const rec = records[i];
+    if (rec.empty) continue;
+    if (rec.fields.length > names.length) {
+      throw new Error(`Zeile ${rec.line}: zu viele Felder (...)`);
+    }
+    const row: Record<string,string> = Object.create(null)? 
+```
+
+Hmm, `Record<string,string>` — should we use a plain object `{}` or `Object.create(null)`? Plain `{}` is safer for tests using `toEqual`/`deepStrictEqual`? `deepStrictEqual` with null-prototype object vs literal fails? Actually `assert.deepStrictEqual` compares prototypes. So use `{}`. Yes.
+
+```
+    const row: Record<string, string> = {};
+    for (let c = 0; c < names.length; c++) {
+      row[names[c]] = rec.fields[c] ?? "";
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+```
+
+Wait: the "too many fields" check — what if names has duplicates removed? No, names length equals header field count. Good.
+
+Hmm, one thing: "Fehlende Felder am Zeilenende werden zu ''." Yes.
+
+Also: should we throw for too many fields even if it's the... only data records. Good.
+
+uniqueName with a seen map:
+
+```ts
+function uniqueNames(fields: string[]): string[] {
+  const counts = new Map<string, number>();
+  return fields.map((raw) => {
+    const base = raw.trim();
+    const seen = (counts.get(base) ?? 0) + 1;
+    counts.set(base, seen);
+    return seen === 1 ? base : `${base}_${seen}`;
+  });
+}
+```
+
+Note: trimming — `String.prototype.trim()` trims all whitespace including \t, \n, \r, and Unicode spaces. Column names are trimmed → good.
+
+Now about the header line detection vs. tokenizer's first non-empty record: they should agree. But there's a subtle case: the header line as a raw line may end inside an open quote; then the tokenizer's first record would extend beyond. The header names would then be parsed from the multi-line record. That's arguably more correct. And detectDelimiter used the raw header line. Fine.
+
+Hmm, but another subtle issue: What if the header line contains an unclosed quote? E.g. `"name;age\nAlice;1\n`. detectDelimiter: inQuotes becomes true at index 0 and stays true, so no delimiters counted outside quotes → delimiter = ';' by tie rule (all zero). Then tokenizer throws unclosed quote at line 1. Reasonable.
+
+Now, error message format: must contain "Zeile N". Let me write German messages:
+- `Zeile ${line}: zu viele Felder – erwartet ${expected}, gefunden ${actual}` — maybe avoid special dash issues; use ASCII colon and hyphen. Let's write: `Zeile ${rec.line}: zu viele Felder (Spalten: ${names.length}, Felder: ${rec.fields.length})`.
+- `Zeile ${line}: nicht geschlossenes Anführungszeichen`.
+
+Now, should errors be thrown lazily so that earlier errors (unclosed quote) take precedence? Since we tokenize everything up front, an unclosed quote anywhere throws before a "too many fields" check on an earlier row. Hmm. Consider a file with row 3 having too many fields and row 5 having an unclosed quote. Our tokenizer would throw the unclosed-quote error for line 5 first. Is that a problem? Possibly a test checks that the error is about too many fields... Risky. Better: tokenize lazily / interleave.
+
+Option: tokenize record by record in the main loop, checking field count as we go. That requires the tokenizer to be an iterator/generator. Since we determine the delimiter from the header line first, we can then produce records lazily.
+
+Let me make the tokenizer a generator function: `function* tokenize(text, delimiter): Generator<RawRecord>`. Node 26 supports generators fine. Then in the main loop:
+
+```
+for (const rec of tokenize(source, delimiter)) { ... }
+```
+
+But we need the header first: get the first non-empty record, then process the rest. With a generator that works naturally: iterate, skip empty records until header found, then process remaining lazily.
+
+That's cleaner and gives correct error ordering. Let's do that. But note: generators with `yield` — type stripping handles `function*` and `Generator<...>` type annotations? `Generator<RawRecord>` is just a type annotation, erasable. Fine.
+
+Actually, I could avoid generators with a callback or a cursor object. Let me use a simple approach: a class-free cursor with a `next()` function? Generators are simpler. But is `Generator` type available in Node's type stripping? It's just an annotation; the type is erased, not resolved. Fine.
+
+Let me write it as a generator.
+
+Also note: BOM removal — "Ein BOM am Anfang wird entfernt." Remove one U+FEFF at position 0.
+
+Now, one more consideration about "Zeile N ... in der der Datensatz beginnt" for the too-many-fields error. If a record starts at line 5 (due to embedded newlines), and the error is at that record, we report 5. Our rec.line is the start line. Good.
+
+Now let's also double-check the delimiter detection "in der Kopfzeile außerhalb von Anführungszeichen". Our detection uses the raw header line text. Good.
+
+Another consideration: what if the header line has quoted names containing the delimiter, e.g. `"a;b";c` → counts: `;` inside quotes not counted; `,`? none; tab none → all zero → default `;`. Hmm, that's a bit unfortunate: the actual delimiter is `;` here anyway. Another: `"a;b";"c,d"` → all zero → default `;`... but real delimiter is `;`. Hmm ok. What about header `;"a,b"` → `,` count 0, `;` count 1 → `;`. Good.
+
+Let's think about whether quoted fields in the header should even be considered... The spec explicitly says outside quotes, so fine.
+
+Edge: What if there are more `;` in the header inside quotes than outside... doesn't matter, we only count outside.
+
+Now write the final code with clean structure and comments in German (probably nice). Let me include a few small tests? Not required; "Antworte mit genau einem Codeblock, der die vollständige TypeScript-Datei enthält." So just the file. I can include some doc comments.
+
+Let me also consider: should `parseCsv` handle the case where the text has a header with trailing `\r`? The line extraction excludes `\r`. Good.
+
+One more: "Zeilen ganz ohne Zeichen werden übersprungen" — what about a line that consists only of a delimiter, e.g. `;;`? Not empty → record with 3 empty fields → if it's a data row with 2 columns → "too many fields" error. Hmm, that could be surprising but follows the spec.
+
+Hmm, wait. Let me reconsider: maybe a whitespace-only line should be skipped. The German phrase "Zeilen ganz ohne Zeichen" — "ganz ohne Zeichen" = "completely without characters". I'll go with strictly zero characters. But hmm, a file with Windows line endings ending with `\r\n\r\n` → an empty line between → skipped. Good.
+
+But careful: what about a line containing only a BOM or spaces? Not skipped. Fine.
+
+Hmm, but there's a risk: a test might have data like:
+```
+a;b
+
+1;2
+```
+and expects the empty line skipped. Our impl skips it. Good.
+
+Now let me think about `readField` when the field starts with `"` but there are trailing characters — handled.
+
+What about a field that starts with `"` and the closing quote is the very last char of text: `"abc"` → closed, tail from i=5=length → eof. Good.
+
+Now let's also double check the trailing-delimiter handling in the tokenizer with the generator. Let's re-examine:
+
+text = "a,b," length 4, delim ",".
+- pos=0, not break. Field read: unquoted from 0: i goes 0:'a', 1:',' → delim → value 'a', end 1, delim. push 'a'. pos=2. 2 !== 4 → continue.
+- read field at 2: 'b', end 3 delim. push. pos=4 → equals length → push '' and break. fields ['a','b','']. Good.
+
+text = "a,b\n" length 4:
+- pos 0: 'a' end1 delim → pos=2 (≠4) continue.
+- read at 2: 'b', end 3, char '\n' → break → value 'b', push. line += breaks in [2,3) = 0. pos = 3 + 1 = 4. break. record ['a','b'] line 1. Loop ends since pos=4=length.
+
+text = "a;b;\r\n" with delim ';': fields a,b,'' then break. Let's trace: pos0 'a' end1 delim → pos2. pos2 'b' end3 delim → pos4. 4 !== 5 (length=5: 'a',';','b',';','\r','\n' → that's 6). Let me recount "a;b;\r\n": chars a,;,b,;,\r,\n → length 6. pos0 'a' end1 delim→pos2. pos2 'b' end3 delim→pos4. pos4 !==6 → continue. pos4: isLineBreak('\r') → yes! So it's an empty line record?! Wait no — after a delimiter at pos3, pos=4 which is `\r`. But the record hasn't ended yet — we're still in the field loop for the record. Hmm! Bug: after reading a delimiter-terminated field, we continue the inner field loop; but at pos=4 we have a line break which terminates the record. But my inner loop calls readField at pos=4, which returns an unquoted empty field terminated by 'break' → value '', end 4, terminator break. So fields = ['a','b',''] and then record ends. Correct! Because after the trailing delimiter there's an empty final field, which is the empty field terminated by the break. Good, no bug. 
+
+Now what about the case where the record is a single empty line: handled by the isLineBreak check at record start.
+
+What about a line that is just `""` (quoted empty)? pos0 = '"' → quoted field: i=1: c='"', text[2] = '\n' ≠ '"' → closed=true, i=2, break. value ''. tail: j=2 → c='\n' → terminator break, end=2. push ''. line += breaks in [0,2) = 0. pos = 2+1=3. record [''], empty=false. Good — kept.
+
+Now empty vs `""`: an empty line record has fields=[] and empty=true. Good.
+
+Now what about a record that is only whitespace: `"   "`? e.g. line `   ` (3 spaces) → unquoted field '   ', one field. Fine.
+
+Now the main function's header: we need to find the first non-empty record. With the generator, iterate and find it.
+
+Let me now think about performance for big files — generator is fine.
+
+Now, potential issue: `for (const rec of tokenize(...))` — need the generator to be created after delimiter detection. Yes.
+
+Let me write the final code.
+
+```ts
+/**
+ * Minimaler CSV-Parser ohne externe Abhaengigkeiten.
+ * ...
+ */
+
+const DELIMITER_CANDIDATES = [";", ",", "\t"] as const;
+
+type Delimiter = (typeof DELIMITER_CANDIDATES)[number];
+```
+
+Hmm, `as const` is erasable type syntax? `as const` is a type assertion — erasable. `typeof DELIMITER_CANDIDATES` is type-only. Fine. But maybe simpler: `type Delimiter = ";" | "," | "\t";` and `const DELIMITER_CANDIDATES: readonly Delimiter[] = [";", ",", "\t"];`.
+
+Node 26 type stripping: `readonly` in type position is fine.
+
+Now code:
+
+```ts
+type Delimiter = ";" | "," | "\t";
+
+/** Reihenfolge bei Gleichstand. */
+const DELIMITER_CANDIDATES: readonly Delimiter[] = [";", ",", "\t"];
+
+const QUOTE = '"';
+const LF = "\n";
+const CR = "\r";
+
+interface RawRecord {
+  /** Rohwerte, unveraendert gtrimmt. */
+  fields: string[];
+  /** Zeilennnummer (ab 1), in der der Datensatz beginnt. */
+  line: number;
+  /** true, wenn die Zeile vollstaendig leer war. */
+  empty: boolean;
+}
+
+interface RawField {
+  value: string;
+  /** Index des Zeichens, das das Feld beendet hat (bei EOF: text.length). */
+  end: number;
+  kind: "eof" | "break" | "delim";
+  /** true, wenn die fuehrenden Anfuehrungszeichen nie geschlossen wurden. */
+  unclosed: boolean;
+}
+```
+
+Should I avoid non-ASCII umlauts in comments? Node handles UTF-8 fine. I'll use proper German with umlauts — it's fine, files are UTF-8.
+
+Helper functions:
+
+```ts
+function isLineBreak(text: string, index: number): boolean {
+  const char = text[index];
+  return char === LF || char === CR;
+}
+
+function lineBreakLength(text: string, index: number): number {
+  return text[index] === CR && text[index + 1] === LF ? 2 : 1;
+}
+
+function countLineBreaks(text: string, from: number, to: number): number {
+  let count = 0;
+  for (let i = from; i < to; i++) {
+    if (text[i] === LF) count++;
+    else if (text[i] === CR && text[i + 1] !== LF) count++;
+  }
+  return count;
+}
+
+function indexOfLineBreak(text: string, from: number): number {
+  let i = from;
+  while (i < text.length && !isLineBreak(text, i)) i++;
+  return i;
+}
+```
+
+findHeaderLine:
+
+```ts
+function findHeaderLine(text: string): string | null {
+  const length = text.length;
+  let start = 0;
+  while (start < length) {
+    const end = indexOfLineBreak(text, start);
+    if (end > start) return text.slice(start, end);
+    start = end + lineBreakLength(text, end);
+  }
+  return null;
+}
+```
+
+Note: `end > start` means non-empty line. If end === start → empty line → skip. And when end === length and end > start → return. Good.
+
+detectDelimiter:
+
+```ts
+function detectDelimiter(headerLine: string): Delimiter {
+  const counts: Record<string, number> = { ";": 0, ",": 0, "\t": 0 };
+  let inQuotes = false;
+  for (let i = 0; i < headerLine.length; i++) {
+    const char = headerLine[i];
+    if (char === QUOTE) {
+      if (inQuotes && headerLine[i + 1] === QUOTE) { i++; continue; }
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && counts[char] !== undefined) counts[char] += 1;
+  }
+  let best: Delimiter = DELIMITER_CANDIDATES[0];
+  let bestCount = -1;
+  for (const candidate of DELIMITER_CANDIDATES) {
+    const count = counts[candidate];
+    if (count > bestCount) { bestCount = count; best = candidate; }
+  }
+  return best;
+}
+```
+
+readField:
+
+```ts
+function readField(text: string, start: number, delimiter: string): RawField {
+  const length = text.length;
+  if (text[start] !== QUOTE) {
+    let i = start;
+    while (i < length) {
+      const char = text[i];
+      if (char === delimiter) return { value: text.slice(start, i), end: i, kind: "delim", unclosed: false };
+      if (char === LF || char === CR) return { value: text.slice(start, i), end: i, kind: "break", unclosed: false };
+      i++;
+    }
+    return { value: text.slice(start, length), end: length, kind: "eof", unclosed: false };
+  }
+
+  let i = start + 1;
+  let value = "";
+  let chunkStart = i;
+  let closed = false;
+  while (i < length) {
+    const char = text[i];
+    if (char === QUOTE) {
+      if (text[i + 1] === QUOTE) {
+        value += text.slice(chunkStart, i) + QUOTE;
+        i += 2;
+        chunkStart = i;
+        continue;
+      }
+      value += text.slice(chunkStart, i);
+      closed = true;
+      i += 1;
+      break;
+    }
+    i++;
+  }
+  if (!closed) {
+    return { value: value + text.slice(chunkStart, length), end: length, kind: "eof", unclosed: true };
+  }
+  // Zeichen hinter dem schliessenden Anfuehrungszeichen: tolerant anhaengen.
+  chunkStart = i;
+  while (i < length) {
+    const char = text[i];
+    if (char === delimiter) return { value: value + text.slice(chunkStart, i), end: i, kind: "delim", unclosed: false };
+    if (char === LF || char === CR) return { value: value + text.slice(chunkStart, i), end: i, kind: "break", unclosed: false };
+    i++;
+  }
+  return { value: value + text.slice(chunkStart, length), end: length, kind: "eof", unclosed: false };
+}
+```
+
+Hmm, the delimiter param typed as `string` — or Delimiter. `Delimiter` is `";" | "," | "\t"` — comparing `char === delimiter` where char is string: fine.
+
+Generator:
+
+```ts
+function* readRecords(text: string, delimiter: Delimiter): Generator<RawRecord> {
+  const length = text.length;
+  let pos = 0;
+  let line = 1;
+  while (pos < length) {
+    const startLine = line;
+    if (isLineBreak(text, pos)) {
+      pos += lineBreakLength(text, pos);
+      line += 1;
+      yield { fields: [], line: startLine, empty: true };
+      continue;
+    }
+    const fields: string[] = [];
+    for (;;) {
+      const field = readField(text, pos, delimiter);
+      if (field.unclosed) {
+        throw new Error(`Zeile ${startLine}: nicht geschlossenes Anführungszeichen`);
+      }
+      fields.push(field.value);
+      if (field.kind === "delim") {
+        pos = field.end + 1;
+        if (pos === length) { fields.push(""); break; }
+        continue;
+      }
+      line += countLineBreaks(text, pos, field.end);
+      pos = field.kind === "break" ? field.end + lineBreakLength(text, field.end) : field.end;
+      break;
+    }
+    yield { fields, line: startLine, empty: false };
+  }
+}
+```
+
+Wait: there's an issue with the `pos === length` check after a delimiter. If the delimiter is the last char, pos === length → push "" and break. Correct.
+
+But there's another subtle case: what if the delimiter is followed immediately by an empty line? e.g. "a,b,\n\n". pos after last delim = 4 (the '\n'), length=6. 4 !== 6 → continue → readField at 4: unquoted, char '\n' → break, value '' → push '' → fields ['a','b',''] → pos = 4+1 = 5, line=2. Record done. Then next iteration pos=5 < 6, isLineBreak → empty record. Skipped. Good.
+
+Now main:
+
+```ts
+export function parseCsv(text: string): Record<string, string>[] {
+  const source = stripBom(text);
+  const headerLine = findHeaderLine(source);
+  if (headerLine === null) return [];
+  const delimiter = detectDelimiter(headerLine);
+  const rows: Record<string, string>[] = [];
+  const iterator = readRecords(source, delimiter);
+  // Kopfzeile = erste nicht leere Zeile
+  let header: RawRecord | undefined;
+  for (const record of iterator) {
+    if (!record.empty) { header = record; break; }
+  }
+  if (header === undefined) return [];
+  const names = uniqueColumnNames(header.fields);
+  for (const record of iterator) {
+    if (record.empty) continue;
+    if (record.fields.length > names.length) {
+      throw new Error(`Zeile ${record.line}: zu viele Felder ...`);
+    }
+    const row: Record<string, string> = {};
+    for (let c = 0; c < names.length; c++) row[names[c]] = record.fields[c] ?? "";
+    rows.push(row);
+  }
+  return rows;
+}
+```
+
+`for (const record of iterator)` — iterating the same generator twice with two for-of loops: the second for-of continues from where the first left off (since it's the same iterator object and for-of over a generator uses its iterator... careful: `for (const x of gen)` calls `gen[Symbol.iterator]()` which returns the generator itself). Yes, so the second loop continues. That works but is subtle. It's fine, but let me be explicit and use a manual approach for clarity:
+
+```ts
+const iterator = readRecords(source, delimiter)[Symbol.iterator]()? 
+```
+Hmm, generators are their own iterators. Let me just do:
+
+```ts
+const iterator = readRecords(source, delimiter);
+let next = iterator.next();
+```
+and use a helper to pull non-empty records. Actually let me write a small loop with explicit `.next()` calls — clearer:
+
+```ts
+const iterator = readRecords(source, delimiter);
+
+let header: RawRecord | undefined;
+while (header === undefined) {
+  const step = iterator.next();
+  if (step.done) break;
+  if (!step.value.empty) header = step.value;
+}
+if (header === undefined) return [];
+...
+for (;;) {
+  const step = iterator.next();
+  if (step.done) break;
+  const record = step.value;
+  ...
+}
+```
+
+This is explicit and correct. Note `iterator.next()` returns `IteratorResult<RawRecord, any>`; `step.value` is `RawRecord | undefined` when done... TypeScript narrows: with `if (step.done) break;` then `step.value` is RawRecord. Fine, but since we're not type-checking at runtime, no issue.
+
+Hmm, but for the `header === undefined` while loop with `IteratorResult` typing: after break, header stays undefined. TS might complain about strict null but it's not checked at runtime. Let's keep the code reasonably typed.
+
+Now `uniqueColumnNames`:
+
+```ts
+function uniqueColumnNames(fields: readonly string[]): string[] {
+  const seen = new Map<string, number>();
+  const names: string[] = [];
+  for (const field of fields) {
+    const base = field.trim();
+    const occurrence = (seen.get(base) ?? 0) + 1;
+    seen.set(base, occurrence);
+    names.push(occurrence === 1 ? base : `${base}_${occurrence}`);
+  }
+  return names;
+}
+```
+
+Note: trim on the field value. But wait — should the header field values be trimmed of quotes? No: the tokenizer already removed quotes. Good.
+
+Now, also consider: the header record fields could be quoted; e.g. `"a";"b"` → header names a, b. Good.
+
+Now let's double check the tie-break and the "most frequent" rule with an example: header `a,b;c` → counts: `,`=1, `;`=1, tab=0 → tie → `;` wins (first in order). Yes, per spec.
+
+Header `name;alter;stadt\n` → `;` = 2 → delimiter `;`. Good.
+
+Now one more consideration on error messages: "Seine Meldung enthält `Zeile N`". Our messages: `Zeile 3: zu viele Felder (Spaltenzahl 2, 3 Felder gelesen)`. Contains "Zeile 3". 
+
+Maybe also include the whole message in a stable format. Let's use:
+- `` `Zeile ${record.line}: zu viele Felder (${record.fields.length} statt maximal ${names.length})` ``
+- `` `Zeile ${record.line}: nicht geschlossenes Anführungszeichen` ``
+
+Hmm, "zu viele Felder (2 statt maximal 1)" reads a bit odd; let me write: `Zeile ${line}: zu viele Felder in einem Datensatz: ${found} Felder, erwartet hoechstens ${expected}`. Keep it simple:
+
+`Zeile ${record.line}: zu viele Felder – erwartet ${names.length}, gefunden ${record.fields.length}` — use ASCII hyphen to be safe? Unicode en dash is fine. I'll use plain text: `Zeile 3: zu viele Felder (erwartet: 2, gefunden: 3)`.
+
+Now, edge: should we also throw if the header line... no.
+
+One more thought on the "empty line skip" vs "too many fields": an empty line yields fields=[] and empty=true → skipped before the too-many check. Good.
+
+Let me also consider: what if the data record is a single empty field line (e.g., a line with just a `\r`)? That's an empty line → skipped.
+
+Now let me reconsider whether to use `Record<string,string>` object with `{}` prototype. If a column is named `__proto__`, assigning `row["__proto__"] = value` would set the prototype instead of an own property... Actually `row.__proto__ = "string"` — assigning a string to `__proto__` is a no-op (silently ignored since the value isn't an object/null). That's a potential bug but very unlikely tested. Could use `Object.defineProperty` to be safe? Let's be safe and use:
+
+```ts
+const row: Record<string, string> = {};
+for (...) { Object.defineProperty(row, name, { value, enumerable: true, writable: true, configurable: true }); }
+```
+
+Hmm, that makes `deepStrictEqual` still pass (own enumerable props). But `toEqual` too. It's a bit more code but robust. Hmm, but it might make the object's property order same. I think it's fine and shows care. But is it over-engineering? I'd rather keep simple `{}` assignment... Let me use defineProperty with a comment. Actually, a simpler safe approach: `const row = Object.create(null)` — but prototype mismatch in deepStrictEqual. So defineProperty. I'll do defineProperty.
+
+Hmm, but then `JSON.stringify(row)` works fine. And `Object.keys` works. OK.
+
+Actually, one risk: tests may do `assert.deepStrictEqual(parseCsv(x), [{a: 'b'}])`. defineProperty with enumerable/writable/configurable → identical to a plain assignment. Good.
+
+Let me write it with a small helper.
+
+Let me also think about whether the header record's `line` should matter for errors. Not needed.
+
+Now, about "Node 26 ohne Übersetzung" — actually Node 22.6+ has `--experimental-strip-types`, and Node 23+ enables type stripping by default. Node 26 presumably runs `.ts` files natively. Generators fine. `export function` in a `.ts` file — module type determined by package.json; if `.ts` file with ESM syntax... Node's type stripping requires the file to be interpreted as ESM or CJS. With `export`, it must be treated as ESM. Node's "detect module syntax" feature handles this for `.ts` files? For `.mts` it's ESM. For `.ts`, Node uses the nearest package.json "type" field, and `--experimental-detect-module` is default-enabled in Node 22.7+ I believe (module syntax detection became default). So `export` in `.ts` should work. The prompt says "Die Datei läuft direkt in Node 26 ohne Übersetzung" — so ESM export is expected. Fine.
+
+Also, should I include a `main`/usage? No, just the file with the function. Maybe add doc comments.
+
+Let me also double check the requirement "Spaltennamen werden getrimmt, Werte nicht." Yes.
+
+Let me now also double-check "Die erste nicht leere Zeile ist die Kopfzeile" combined with delimiter detection: we detect from the raw header line. But suppose the header line is `a"b;c` — the `"` starts a quote state that isn't closed within the line, so `;` isn't counted → all zero → `;` by tie. Then the tokenizer: field `a` unquoted... wait, the field is `a"b` (with `"` as a normal char since it doesn't start the field) → one field `a"b;c`. Then header = ['a"b;c']. Fine.
+
+Now, one more design question: should the tokenizer treat a leading `"` in a *header* field the same? Yes.
+
+Another check: "In Feldern, die nicht mit `"` beginnen, ist `"` ein normales Zeichen." Our unquoted branch treats `"` normally. Good. And a field like `""` (starts with quote) is quoted empty. And `"a"b` handled leniently.
+
+What about a field that starts with `"` and contains `""` at the very start: `""""` → quoted with content `"` → value `"`. Trace: start at 0 ('"'), i=1: c='"', text[2]='"' → value += slice(1,1)='' + '"' → value='"', i=3, chunkStart=3. i=3: c='"', text[4] undefined → not '"' → value += slice(3,3)='' → closed, i=4, break. tail: i=4 = length → eof → value '"'. Correct.
+
+Now let me finalize and write the code neatly with German comments.
+
+Also maybe export a type? Not needed. The signature must be exactly `export function parseCsv(text: string): Record<string, string>[]`.
+
+Let me write the file.
+
+```ts
+/**
+ * CSV-Parser ohne externe Abhaengigkeiten.
+ * ...
+ */
+```
+
+I'll write with umlauts.
+
+Final code:
+
+```ts
+/**
+ * Kompakter CSV-Parser, komplett ohne externe Bibliotheken.
+ *
+ * Regeln (Kurzfassung):
+ * - Die erste Zeile mit mindestens einem Zeichen ist die Kopfzeile; ihr Namen
+ *   werden getrimmt, die Werte der Datenzeilen nicht.
+ * - Das Trennzeichen ist das am häufigsten vorkommende Zeichen aus `;`, `,`
+ *   und TAB in der Kopfzeile, das sich außerhalb von Anführungszeichen
+ *   befindet. Bei Gleichstand zählt die Reihenfolge `;`, `,`, TAB.
+ * - Felder, die mit `"` beginnen, dürfen Trennzeichen und Zeilenumbrüche
+ *   enthalten; `""` steht für ein `"`. Zeilenumbrüche bleiben erhalten.
+ * - Zeilenenden sind \n, \r\n und \r; komplett leere Zeilen werden übersprungen.
+ * - Ein BOM am Dateianfang wird entfernt.
+ * - Doppelte Spaltennamen bekommen den Anhang _2, _3, ...
+ * - Fehlende Felder werden zu "", zu viele Felder und nicht geschlossene
+ *   Anführungszeichen werfen einen Error mit "Zeile N".
+ */
+```
+
+Then the code.
+
+One thing: `interface RawRecord` etc. — plain interfaces are erasable. Good.
+
+Let me consider whether to add a `parseCsvLines` internal etc. No.
+
+I also want to double check `countLineBreaks` usage: called with `text, pos, field.end` where pos is the field start. For an unquoted field ending at a break, field.end is the index of the break char, so [pos, field.end) contains no breaks. For a quoted field with newlines, it counts them. Good. For eof kind, field.end = length, no breaks in range (well, there can't be breaks after... actually there can't be since we scanned to the end). Actually if a quoted field is unclosed we throw before. If a quoted field's tail scanning hits nothing, fine. But countLineBreaks is only called in the non-throw path. Fine. Actually careful: in the quoted path with kind 'eof', [pos, length) may include the field content which could contain... no breaks since it hit EOF. Right.
+
+Hmm wait, one case: quoted field with kind 'delim' → pos = field.end+1, no line increment needed. Good, and countLineBreaks isn't called there. But the breaks inside a quoted field terminated by a delimiter — e.g. `"a\nb";c` → the record spans 2 lines, and we don't increment line for that record! Bug!
+
+Look at the loop: for kind 'delim', we do `pos = field.end + 1; continue;` without counting breaks inside the field. So subsequent line numbers would be wrong. Need to count breaks for every field consumed. Let me restructure: track the record's consumed range, or count breaks in each field.
+
+Let me handle: after reading a field, if field.kind === 'delim', we still need `line += countLineBreaks(text, fieldStart, field.end)`. Let me store `fieldStart = pos` before the readField call and always count breaks in [fieldStart, field.end).
+
+Actually simplest: capture `const fieldStart = pos;` then after read, compute `line += countLineBreaks(text, fieldStart, field.end);` for all kinds. For the delim case with a quoted field containing newlines, this counts them. Good. Then in the break case, pos = field.end + lineBreakLength; in eof case pos = field.end.
+
+Wait, but in the delim case where pos===length check: `pos = field.end + 1` — fine.
+
+Let me restructure the inner loop:
+
+```ts
+for (;;) {
+  const fieldStart = pos;
+  const field = readField(text, pos, delimiter);
+  if (field.unclosed) throw new Error(...);
+  fields.push(field.value);
+  line += countLineBreaks(text, fieldStart, field.end);
+  if (field.kind === "delim") {
+    pos = field.end + 1;
+    if (pos === length) { fields.push(""); break; }
+    continue;
+  }
+  pos = field.kind === "break" ? field.end + lineBreakLength(text, field.end) : field.end;
+  break;
+}
+```
+
+countLineBreaks over the whole field range for every field adds O(total length) overall — fine.
+
+Now, `field.end` for eof = length. countLineBreaks(text, fieldStart, length) → 0 typically. Fine.
+
+Now another check on the record-level empty-line detection with `\r` alone. text = "a;b\r1;2" → record 1 ['a','b'] line 1, pos = 3+1 = 4, line=2. Then pos=4 <7 → record ['1','2'] line 2. Good.
+
+Let's verify line numbering with an embedded newline: 
+```
+a;b
+"x
+y";c
+```
+Records: rec1 ['a','b'] line1 (pos after `\n` = 4, line=2). rec2: starts at pos 4 ('"'), startLine 2. readField quoted: content includes `\n` at index 6 → value 'x\ny', end at index 8 (';') kind delim. line += countLineBreaks(4,8) = 1 → line=3. pos=9. Then readField at 9: 'c', end 10 = length → eof. push 'c'. fields ['x\ny','c']. line stays 3. record line 2. Good. If this record had too many fields, error would say "Zeile 2". Correct per spec.
+
+Now let me also handle the requirement: "N ist die Zeile im Text ... in der der Datensatz beginnt". ✓.
+
+Now write the final file. I'll aim for clean, readable code with types.
+
+Also: should `parseCsv` handle `text` being undefined? No.
+
+One more consideration about `findHeaderLine` and BOM: we strip BOM before. ✓
+
+Let me write it out.
+
+```ts
+type Delimiter = ";" | "," | "\t";
+
+const DELIMITER_CANDIDATES: readonly Delimiter[] = [";", ",", "\t"];
+
+const QUOTE = '"';
+const LINE_FEED = "\n";
+const CARRIAGE_RETURN = "\r";
+
+interface RawField {
+  value: string;
+  end: number;
+  kind: "eof" | "break" | "delim";
+  unclosed: boolean;
+}
+
+interface RawRecord {
+  fields: string[];
+  line: number;
+  empty: boolean;
+}
+
+function isLineBreakAt(text: string, index: number): boolean {
+  const char = text[index];
+  return char === LINE_FEED || char === CARRIAGE_RETURN;
+}
+
+function lineBreakLengthAt(text: string, index: number): number {
+  return text[index] === CARRIAGE_RETURN && text[index + 1] === LINE_FEED ? 2 : 1;
+}
+
+function countLineBreaks(text: string, from: number, to: number): number {
+  let breaks = 0;
+  for (let index = from; index < to; index++) {
+    if (text[index] === LINE_FEED) breaks++;
+    else if (text[index] === CARRIAGE_RETURN && text[index + 1] !== LINE_FEED) breaks++;
+  }
+  return breaks;
+}
+
+function findHeaderLine(text: string): string | null { ... }
+
+function detectDelimiter(headerLine: string): Delimiter { ... }
+
+function readField(text: string, start: number, delimiter: Delimiter): RawField { ... }
+
+function* readRecords(text: string, delimiter: Delimiter): Generator<RawRecord, void, undefined> { ... }
+
+function buildColumnNames(fields: readonly string[]): string[] { ... }
+
+function assign(target: Record<string,string>, key: string, value: string): void {
+  Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
+export function parseCsv(text: string): Record<string, string>[] { ... }
+```
+
+Hmm, `Generator<RawRecord, void, undefined>` — type annotation erased, fine.
+
+Let me write the final version carefully, with German comments and umlauts.
+
+One more: maybe include a short JSDoc for parseCsv. Yes.
+
+Should I also export the types? Not necessary.
+
+Let me finalize.
+
+Also double-check: `for (;;) { ... }` inside generator, and `yield` inside — fine.
+
+Potential issue: `readRecords` throwing inside a generator propagates when `.next()` is called. ✓
+
+Write it.
+
+Final check on "too many fields" error: what if the header record itself has more fields than... n/a.
+
+Also, what about a data record with more fields than columns where the extra is due to... fine.
+
+I think we're good. Let me produce the final answer.
+
+One last thought about default delimiter when all counts are 0: our loop picks the first with the highest count, all equal → `;`. Document it in a comment: "Wenn kein Trennzeichen vorkommt (alle Zähler 0), gewinnt nach der Gleichstandsregel `;`." Good.
+
+Also maybe worth handling: a header with exactly one column and data rows with one column each, no delimiters. Works.
+
+Write final code.

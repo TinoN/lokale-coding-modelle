@@ -1,0 +1,456 @@
+Let me break down this problem carefully:
+
+1. **Position calculation**: `menge * einzelpreisCent` rounded to nearest cent (kaufmännisch = round half up). The tricky part is that `menge` can have up to 3 decimal places, and we need to avoid floating point errors. The example: 1.005 * 100 = 101 (not 100 due to floating point).
+
+2. **Rabatt distribution**: `rabattCent` is distributed proportionally to each position's `summeCent`. Each position gets `floor(share)`, then the remaining cents go to positions with the largest fractional remainders (ties broken by earlier position index).
+
+3. **Steuern**: For each unique tax rate, sum the net amounts after discount, then calculate tax on that total (not per position), rounded kaufmännisch.
+
+4. **Validation**: `rabattCent` must be non-negative, integer, and ≤ sum of all positions.
+
+Let me think about the rounding carefully:
+
+**Kaufmännisch runden (round half up)**: For negative numbers, we need to be careful, but since all our values are non-negative (prices, quantities ≥ 0), we just need `Math.floor(x + 0.5)`.
+
+**Floating point issue with menge * einzelpreisCent**: 
+- `menge` has at most 3 decimal places, so `menge * 1000` is an integer.
+- `einzelpreisCent` is an integer.
+- So `menge * einzelpreisCent = (menge * 1000 * einzelpreisCent) / 1000`
+- We need to round this to an integer (kaufmännisch).
+- To avoid floating point: compute `menge * 1000` as an integer (this should be exact since it's at most 3 decimal places... but wait, 1.005 * 1000 = 1004.9999... in floating point!)
+
+Actually, the problem states `menge` has at most 3 decimal places. So `menge * 1000` should theoretically be an integer. But due to floating point, `1.005 * 1000` might be `1004.9999999...`.
+
+Let me think about this differently. We need `round(menge * einzelpreisCent)` with half-up rounding.
+
+Since `menge` has at most 3 decimal places, let `mengeMilli = Math.round(menge * 1000)` (this gives us the exact integer representing `menge * 1000`). Then:
+- `menge * einzelpreisCent = mengeMilli * einzelpreisCent / 1000`
+- We need to round this to nearest integer (half up).
+- `mengeMilli * einzelpreisCent` is an integer product, no floating point issues.
+- Dividing by 1000 and rounding half up: `Math.floor(mengeMilli * einzelpreisCent / 1000 + 0.5)` — but this division might have floating point issues too.
+
+Better approach: `mengeMilli * einzelpreisCent` is a product of two integers. Let's call it `product`. We need `round(product / 1000)` with half up.
+- `Math.floor(product / 1000)` gives the floor.
+- The remainder is `product % 1000`.
+- If remainder >= 500, we round up, else we round down.
+
+Wait, but `product` could be large. `menge` can be any non-negative number with 3 decimal places, and `einzelpreisCent` can be any non-negative integer. The product `mengeMilli * einzelpreisCent` could exceed `Number.MAX_SAFE_INTEGER` in theory, but for practical purposes (and since the problem seems to expect this to work with regular numbers), I'll assume it fits.
+
+Actually, let me reconsider. `menge` is a number with at most 3 decimal places. `Math.round(menge * 1000)` should give us the exact integer for `menge * 1000` in most practical cases.
+
+For the rounding:
+```ts
+const mengeMilli = Math.round(menge * 1000);
+const product = mengeMilli * einzelpreisCent; // integer product
+const summeCent = Math.floor(product / 1000 + 0.5); // kaufmännisch runden
+```
+
+Wait, `Math.floor(product / 1000 + 0.5)` — is this safe? If `product / 1000` is something like `100.5` exactly, we get `Math.floor(101.0) = 101`. But `product / 1000` might have floating point issues.
+
+Better: use the remainder approach:
+```ts
+const quotient = Math.floor(product / 1000);
+const remainder = product - quotient * 1000;
+const summeCent = remainder >= 500 ? quotient + 1 : quotient;
+```
+
+But `product / 1000` and `product % 1000` should be safe if `product` is a safe integer, since dividing by 1000 and multiplying back should be exact for the floor part... Actually no, `Math.floor(product / 1000)` might be wrong if `product / 1000` is like `99.9999999999` due to floating point when it should be `100`.
+
+Hmm, let me think again. If `product` is an integer (which it is, being the product of two integers), then `Math.floor(product / 1000)` — is this always correct?
+
+`product / 1000` in floating point: if `product = 100000`, then `100000 / 1000 = 100` exactly (since 100 is representable). If `product = 100001`, then `100001 / 1000 = 100.001` which floors to 100. Correct.
+
+What about edge cases? `product = 999999999999` (a large number). `999999999999 / 1000 = 999999999.999`. `Math.floor(999999999.999)` should be `999999999`. Is `999999999.999` exactly representable? It's `999999999 + 999/1000`. In binary, `999/1000` is not exact, so the float might be slightly above or below. But `Math.floor` should still give `999999999` since the float representation of `999999999.999` will be something like `999999999.9990000000...` or `999999999.99899...`, both floor to `999999999`.
+
+Actually, there could be an issue if `product / 1000` rounds UP to an integer due to floating point. For example, if `product = 1000000000000001`, then `product / 1000 = 1000000000000.001`, which might round to `1000000000000` in floating point... no wait, that's less than 2^53, so it should be fine.
+
+For very large products, this could be an issue, but let's assume the problem uses reasonable numbers.
+
+Actually, a cleaner approach: use `Math.trunc` or just integer division:
+
+```ts
+const q = Math.floor(product / 1000);
+const r = product % 1000;
+```
+
+Wait, `product % 1000` in JavaScript for positive integers should give the exact remainder. And `Math.floor(product / 1000)` — let me verify: if `product = 1000500`, then `product / 1000 = 1000.5`, `Math.floor(1000.5) = 1000`, `product % 1000 = 500`. So `r >= 500` → round up to 1001. Correct!
+
+What about `product = 1000499`? `product / 1000 = 1000.499`, `Math.floor = 1000`, `product % 1000 = 499`. `499 < 500` → 1000. Correct!
+
+What about potential floating point issue with `Math.floor(product / 1000)` when `product` is exactly divisible by 1000? E.g., `product = 1000`. `1000 / 1000 = 1`. `Math.floor(1) = 1`. `1000 % 1000 = 0`. Correct.
+
+I think for products that fit in a safe integer, `Math.floor(product / 1000)` and `product % 1000` will work correctly because the quotient and remainder of integer division by a small number like 1000 will be exact in floating point (since both the quotient and remainder are themselves representable, and their sum equals the product).
+
+Actually, I realize there might be a subtle issue. Let me think more carefully.
+
+If `product = 1000 * q + r` where `0 <= r < 1000`, and `product` is a safe integer, then:
+- `product / 1000` in floating point: this is `q + r/1000`. Since `q` is an integer ≤ product/1000, and `r/1000` is a fraction, the float representation of `q + r/1000` should be exact if `q` fits in the mantissa with room for `r/1000`. For numbers up to 2^53, this should be fine.
+- `Math.floor(product / 1000)`: if the float representation is exactly `q + r/1000` where `r > 0`, this gives `q`. If `r = 0`, it gives `q`. Correct.
+- `product % 1000`: This should give `r` exactly for positive integers. In JS, the `%` operator for integers gives the exact remainder.
+
+OK, I'm satisfied this approach works.
+
+**Rabatt distribution**:
+- Each position's share = `rabattCent * summeCent[i] / totalSumme`
+- Base (floor) share for each position: `Math.floor(rabattCent * summeCent[i] / totalSumme)`
+- But we need to be careful about floating point here too.
+
+Actually, let me think about this differently. The rabatt is distributed proportionally. We need `floor` of the proportional share, then distribute the remaining cents.
+
+`share[i] = rabattCent * summeCent[i] / totalSumme`
+
+To avoid floating point issues, I can compute:
+- `numerator = rabattCent * summeCent[i]` (integer * integer = integer)
+- `base[i] = Math.floor(numerator / totalSumme)` 
+- `remainder[i] = numerator - base[i] * totalSumme` (this is `numerator % totalSumme`)
+
+Then the total of all base values is some number `B`, and the remaining cents to distribute are `rabattCent - B`. We distribute one cent each to the positions with the highest `remainder[i]`, breaking ties by position index (earlier position first).
+
+Wait, but `rabattCent` could be 0. And `totalSumme` could be 0 (if all positions have summeCent = 0). Let me handle that edge case.
+
+If `totalSumme` is 0, then all `summeCent` are 0, and the rabatt must also be 0 (since rabattCent ≤ totalSumme). So no distribution needed.
+
+For the tax calculation:
+- For each tax rate, sum up the net amounts (after discount) of positions with that tax rate → `nettoCent` for that tax rate.
+- `steuerCent = kaufmännisch runden(nettoCent * steuersatz / 100)`
+- Since `nettoCent` is an integer and `steuersatz` is an integer, `nettoCent * steuersatz` is an integer. We need to divide by 100 and round half up.
+- `product = nettoCent * steuersatz` (integer)
+- `steuerCent = Math.floor(product / 100 + 0.5)` — same issue as before, use the remainder approach.
+
+Wait, actually for `nettoCent * steuersatz / 100`:
+- `product = nettoCent * steuersatz`
+- `q = Math.floor(product / 100)`
+- `r = product % 100`
+- `steuerCent = r >= 50 ? q + 1 : q`
+
+This should be fine.
+
+**Validation**:
+- `rabattCent` must be ≥ 0
+- `rabattCent` must be an integer (`Number.isInteger(rabattCent)`)
+- `rabattCent` must be ≤ sum of all summeCent values
+
+Let me now code this up:
+
+```ts
+export type Position = { name: string; menge: number; einzelpreisCent: number; steuersatz: number };
+
+export function berechneRechnung(positionen: Position[], rabattCent: number): {
+  positionen: { name: string; summeCent: number; rabattCent: number }[];
+  steuern: { satz: number; nettoCent: number; steuerCent: number }[];
+  nettoCent: number;
+  bruttoCent: number;
+} {
+  // Calculate summeCent for each position
+  const summen: number[] = positionen.map(p => {
+    const mengeMilli = Math.round(p.menge * 1000);
+    const product = mengeMilli * p.einzelpreisCent;
+    const q = Math.floor(product / 1000);
+    const r = product % 1000;
+    return r >= 500 ? q + 1 : q;
+  });
+  
+  const totalSumme = summen.reduce((a, b) => a + b, 0);
+  
+  // Validation
+  if (rabattCent < 0) throw new RangeError("...");
+  if (!Number.isInteger(rabattCent)) throw new RangeError("...");
+  if (rabattCent > totalSumme) throw new RangeError("...");
+  
+  // Distribute rabatt
+  const rabattProPosition: number[] = new Array(positionen.length).fill(0);
+  
+  if (rabattCent > 0 && totalSumme > 0) {
+    // Calculate base (floor) shares and remainders
+    const baseShares: number[] = summen.map(s => Math.floor(rabattCent * s / totalSumme));
+    // Wait, rabattCent * s could overflow... but let's assume it doesn't for reasonable inputs
+    // Actually rabattCent and s are both integers, their product should be safe for reasonable inputs
+    
+    const remainders: number[] = summen.map((s, i) => {
+      const numerator = rabattCent * s;
+      return numerator - baseShares[i] * totalSumme;
+    });
+    
+    let distributed = baseShares.reduce((a, b) => a + b, 0);
+    let remaining = rabattCent - distributed;
+    
+    // Create indices sorted by remainder descending, then by index ascending
+    const indices = Array.from({ length: positionen.length }, (_, i) => i);
+    indices.sort((a, b) => remainders[b] - remainders[a] || a - b);
+    
+    for (let k = 0; k < remaining; k++) {
+      rabattProPosition[indices[k]] = baseShares[indices[k]] + 1;
+    }
+    // For positions not in the "remaining" set, they get their base share
+    for (let i = 0; i < positionen.length; i++) {
+      if (rabattProPosition[i] === 0 && baseShares[i] === 0) {
+        rabattProPosition[i] = 0; // already 0
+      } else if (rabattProPosition[i] === 0) {
+        rabattProPosition[i] = baseShares[i];
+      }
+    }
+  }
+  // Actually, let me redo this more cleanly
+  
+  // ...
+}
+```
+
+Hmm, let me redo the rabatt distribution more cleanly:
+
+```ts
+const rabattProPosition: number[] = new Array(positionen.length).fill(0);
+
+if (rabattCent > 0 && totalSumme > 0) {
+  const baseShares: number[] = [];
+  const remainders: number[] = [];
+  
+  for (let i = 0; i < positionen.length; i++) {
+    const numerator = rabattCent * summen[i];
+    const base = Math.floor(numerator / totalSumme);
+    baseShares.push(base);
+    remainders.push(numerator - base * totalSumme);
+  }
+  
+  const distributed = baseShares.reduce((a, b) => a + b, 0);
+  const restCents = rabattCent - distributed;
+  
+  // Sort indices by remainder descending, then by original index ascending
+  const indices = Array.from({ length: positionen.length }, (_, i) => i);
+  indices.sort((a, b) => remainders[b] - remainders[a] || a - b);
+  
+  // Start with base shares
+  for (let i = 0; i < positionen.length; i++) {
+    rabattProPosition[i] = baseShares[i];
+  }
+  
+  // Give +1 cent to top `restCents` positions
+  for (let k = 0; k < restCents; k++) {
+    rabattProPosition[indices[k]]++;
+  }
+}
+```
+
+This is cleaner. Let me verify: if `rabattCent = 0` or `totalSumme = 0`, all rabattProPosition are 0. Good.
+
+Wait, there's an issue with `Math.floor(numerator / totalSumme)`. Since `numerator` and `totalSumme` are both integers, `numerator / totalSumme` is a float. `Math.floor` of this should give the correct integer floor... as long as the result fits in a float precisely enough. For the floor to be wrong, we'd need `numerator / totalSumme` to round to the next integer in floating point, which happens when `numerator` is very close to a multiple of `totalSumme`. 
+
+Actually, for positive integers `a` and `b`, `Math.floor(a / b)` is correct as long as `a / b` in floating point is less than the true value. The true value of `a/b` is `q + r/b` where `q = a // b` and `0 <= r < b`. If `r > 0`, then the true value is between `q` and `q+1`. The float representation of `a/b` should also be between `q` and `q+1` (or exactly `q` if `r` is very small and rounds down, or very close to `q+1` if `r` is close to `b` and rounds up). 
+
+Hmm, this is getting complicated. Let me think about when `Math.floor(a/b)` could be wrong for positive integers a, b:
+- It would be wrong if the float representation of `a/b` is ≥ `q+1` when it should be `q`. This happens if `a/b` is very close to `q+1` (i.e., `r` is very close to `b`).
+- For example, `a = q*b + (b-1)`, so `a/b = q + (b-1)/b`. If `(b-1)/b` is very close to 1, the float might round up to `q+1`.
+- This would require `(b-1)/b` to be so close to 1 that the float rounds to exactly `q+1`. This can happen for large `b` values.
+
+To be safe, I could use a different approach. Since both `rabattCent` and `summen[i]` and `totalSumme` are integers, I can compute the floor of the division more carefully.
+
+Actually, for the problem at hand, the numbers are likely to be reasonable (not billions of positions with billions of cents). Let me just use `Math.floor` and trust that for reasonable inputs it works. The problem is about avoiding floating point in the *multiplication* step (menge * einzelpreisCent), not necessarily in the rabatt distribution.
+
+But to be extra safe, I can use:
+```ts
+const base = Math.floor(numerator / totalSumme);
+// Verify: base * totalSumme <= numerator < (base + 1) * totalSumme
+```
+
+If I'm worried, I could do:
+```ts
+const base = Math.trunc(numerator / totalSumme); // same as floor for positive
+```
+
+Or even better, for the specific case where we know both are positive integers:
+```ts
+const base = (numerator / totalSumme) | 0; // only works for values < 2^31
+```
+
+That's too limited. Let me just use `Math.floor` and add a safety check:
+
+Actually, you know what, let me just think about this more carefully. For the rabatt distribution, the key insight is that we're computing `floor(rabattCent * summeCent[i] / totalSumme)`. All three are non-negative integers. The product `rabattCent * summeCent[i]` is a non-negative integer (assuming it fits in a safe integer). Then dividing by `totalSumme` (also a positive integer) and taking floor.
+
+The question is: can `Math.floor(n / d)` give a wrong result when `n` and `d` are positive integers?
+
+If `n = d * q + r` with `0 <= r < d`, then the true value of `n/d` is `q + r/d`. The float value of `n/d` is some approximation of `q + r/d`. 
+
+The float `n/d` equals `fl(n) * fl(1/d)` approximately... no, it's actually computed as the correctly-rounded result of dividing the float representations of n and d.
+
+Since n and d are integers ≤ 2^53, their float representations are exact. The division `n / d` in IEEE 754 gives the correctly rounded result of the true mathematical quotient. So `fl(n/d)` is the nearest float to the true value `q + r/d`.
+
+If `r = 0`, the true value is `q` (an integer), and `fl(n/d) = q` exactly (since integers up to 2^53 are exactly representable). So `Math.floor(q) = q`. ✓
+
+If `r > 0`, the true value is `q + r/d` where `0 < r/d < 1`. The nearest float to this value could be:
+- If `r/d` is small enough, the nearest float is `q` (or a float very slightly above `q`). In this case `Math.floor` gives `q`. ✓
+- If `r/d` is close to 1, the nearest float could be `q + 1` (if `q + r/d` rounds up to `q + 1`). But `q + r/d < q + 1`, so the float would need to round UP to `q+1`. This happens when `q + r/d` is closer to `q+1` than to the next float below `q+1`.
+
+Wait, can `fl(n/d) > q + r/d`? Yes, if the true value rounds up. Can `fl(n/d) = q + 1`? Only if the true value `q + r/d` is ≥ `q + 1 - ulp(q+1)/2`. Since `r/d < 1`, we need `1 - r/d < ulp(q+1)/2`, i.e., `r/d > 1 - ulp(q+1)/2`. For typical values of `q`, `ulp(q+1)` is tiny compared to 1, so this is essentially impossible unless `r = d - 1` and `q` is very small.
+
+Hmm, let me think of a concrete example. `n = 1, d = 3`. True value = 1/3 = 0.333... Float = 0.333... (slightly above or below). Floor = 0. ✓
+
+`n = 3, d = 3`. True value = 1. Float = 1. Floor = 1. ✓
+
+`n = 2, d = 3`. True value = 0.666... Float ≈ 0.666... Floor = 0. ✓
+
+I think for all practical purposes with numbers fitting in 53-bit integers, `Math.floor(n/d)` is correct. The only way it fails is in extremely pathological cases with very large numbers where the float representation of the quotient crosses an integer boundary. For this problem, I'll use `Math.floor` and it should be fine.
+
+Now let me also think about the `mengeMilli * einzelpreisCent` computation. `mengeMilli` is at most... well, `menge` can be any non-negative number with 3 decimal places. If `menge = 1000000.000`, then `mengeMilli = 1000000000`. If `einzelpreisCent = 1000000`, then the product is `10^12`, which is within 2^53 ≈ 9×10^15. So we should be fine for reasonable inputs.
+
+But wait, what if `menge` is something like `0.1`? Then `Math.round(0.1 * 1000) = Math.round(100.00000000000001) = 100`. Good.
+
+What about `menge = 1.005`? `1.005 * 1000 = 1004.9999999999999` (in floating point). `Math.round(1004.9999999999999) = 1005`. Good! The problem states that `menge` has at most 3 decimal places, so multiplying by 1000 and rounding should give the correct integer.
+
+Then `mengeMilli * einzelpreisCent = 1005 * 100 = 100500`. `100500 / 1000 = 100.5`. `q = 100`, `r = 500`. `r >= 500` → `101`. ✓ (The problem example: 1.005 × 100 = 101 Cent).
+
+Now for the tax calculation:
+- For each position, `nettoNachRabatt[i] = summeCent[i] - rabattProPosition[i]`
+- Group by `steuersatz`, sum up `nettoNachRabatt` for each group → `steuerNettoCent`
+- `steuerCent = kaufmännisch runden(steuerNettoCent * steuersatz / 100)`
+  - `product = steuerNettoCent * steuersatz` (integer)
+  - `q = Math.floor(product / 100)`, `r = product % 100`
+  - `steuerCent = r >= 50 ? q + 1 : q`
+
+Let me put it all together now:
+
+```ts
+export type Position = { name: string; menge: number; einzelpreisCent: number; steuersatz: number };
+
+export function berechneRechnung(positionen: Position[], rabattCent: number): {
+  positionen: { name: string; summeCent: number; rabattCent: number }[];
+  steuern: { satz: number; nettoCent: number; steuerCent: number }[];
+  nettoCent: number;
+  bruttoCent: number;
+} {
+  // 1. Calculate summeCent for each position
+  const summen: number[] = positionen.map(p => {
+    const mengeMilli = Math.round(p.menge * 1000);
+    const product = mengeMilli * p.einzelpreisCent;
+    const q = Math.floor(product / 1000);
+    const r = product - q * 1000; // same as product % 1000 for non-negative
+    return r >= 500 ? q + 1 : q;
+  });
+
+  const totalSumme = summen.reduce((a, b) => a + b, 0);
+
+  // 2. Validate rabattCent
+  if (rabattCent < 0) throw new RangeError("rabattCent muss ≥ 0 sein");
+  if (!Number.isInteger(rabattCent)) throw new RangeError("rabattCent muss eine ganze Zahl sein");
+  if (rabattCent > totalSumme) throw new RangeError("rabattCent darf die Gesamtsumme nicht überschreiten");
+
+  // 3. Distribute rabatt proportionally
+  const rabattProPosition: number[] = positionen.map(() => 0);
+
+  if (rabattCent > 0 && totalSumme > 0) {
+    const baseShares: number[] = [];
+    const remainders: number[] = [];
+
+    for (let i = 0; i < positionen.length; i++) {
+      const numerator = rabattCent * summen[i];
+      const base = Math.floor(numerator / totalSumme);
+      baseShares.push(base);
+      remainders.push(numerator - base * totalSumme);
+    }
+
+    const distributed = baseShares.reduce((a, b) => a + b, 0);
+    const restCents = rabattCent - distributed;
+
+    const indices = Array.from({ length: positionen.length }, (_, i) => i);
+    indices.sort((a, b) => remainders[b] - remainders[a] || a - b);
+
+    for (let i = 0; i < positionen.length; i++) {
+      rabattProPosition[i] = baseShares[i];
+    }
+
+    for (let k = 0; k < restCents; k++) {
+      rabattProPosition[indices[k]]++;
+    }
+  }
+
+  // 4. Calculate tax per rate
+  const steuerMap = new Map<number, number>(); // satz -> nettoCent (after rabatt)
+
+  for (let i = 0; i < positionen.length; i++) {
+    const netto = summen[i] - rabattProPosition[i];
+    const satz = positionen[i].steuersatz;
+    steuerMap.set(satz, (steuerMap.get(satz) ?? 0) + netto);
+  }
+
+  const steuern = [...steuerMap.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([satz, netto]) => {
+      const product = netto * satz;
+      const q = Math.floor(product / 100);
+      const r = product - q * 100;
+      const steuer = r >= 50 ? q + 1 : q;
+      return { satz, nettoCent: netto, steuerCent: steuer };
+    });
+
+  // 5. Totals
+  const nettoCent = totalSumme - rabattCent;
+  const summeSteuern = steuern.reduce((a, s) => a + s.steuerCent, 0);
+  const bruttoCent = nettoCent + summeSteuern;
+
+  // 6. Build result
+  return {
+    positionen: positionen.map((p, i) => ({
+      name: p.name,
+      summeCent: summen[i],
+      rabattCent: rabattProPosition[i],
+    })),
+    steuern,
+    nettoCent,
+    bruttoCent,
+  };
+}
+```
+
+Wait, I need to double-check the `nettoCent` calculation. The problem says `nettoCent` is "die Gesamtsumme nach Rabatt". That's `totalSumme - rabattCent`. And `bruttoCent` is "die Gesamtsumme samt Steuern", which is `nettoCent + sum(alle steuerCent)`.
+
+Let me also double-check: is `nettoCent` equal to `summen[i] - rabattProPosition[i]` summed over all i? Yes, because:
+- `summen` sum = totalSumme
+- `rabattProPosition` sum = rabattCent (by construction)
+- So `sum(summen[i] - rabattProPosition[i]) = totalSumme - rabattCent = nettoCent` ✓
+
+And the steuerMap's netto values sum to `nettoCent` as well. ✓
+
+One more thing to verify: the `product % 1000` approach. Since `product = mengeMilli * p.einzelpreisCent`, both are non-negative integers (menge ≥ 0, einzelpreisCent ≥ 0), so `product ≥ 0`. And `q = Math.floor(product / 1000) ≥ 0`. So `r = product - q * 1000` is `product % 1000` and is non-negative. ✓
+
+Similarly for the tax: `netto * satz` is non-negative (netto after rabatt is ≥ 0 since rabatt ≤ summe, and satz ≥ 0). ✓
+
+Actually wait, can `netto` be negative? If a position has `summeCent = 0` and gets `rabattCent > 0` assigned to it? Let's check: if `summen[i] = 0`, then `numerator = rabattCent * 0 = 0`, `base = 0`, `remainder = 0`. So `rabattProPosition[i]` starts at 0. But could it get +1 from the restCents distribution? Only if it's in the top `restCents` positions by remainder. Since its remainder is 0, it would only get a +1 if ALL positions have remainder 0 (which means `totalSumme` divides `rabattCent * summen[i]` for all i, which happens when all `summen[i] = 0`, but then `totalSumme = 0` and we skip the distribution). Or if it has the largest remainder among all, but 0 remainder... hmm.
+
+Actually wait, if some positions have `summen[i] = 0`, they still appear in the indices array and could get a +1 if they have a high enough remainder. But their remainder is 0. So they'd only get +1 if all other positions also have remainder 0.
+
+If all positions have `summen[i] = 0`, then `totalSumme = 0`, and we skip the distribution entirely (the `if` condition requires `totalSumme > 0`). So that's fine.
+
+What if some positions have `summen[i] > 0` and some have `summen[i] = 0`? The zero ones have remainder 0. The positive ones might have non-zero remainders. So the zero ones would be at the bottom of the sort and wouldn't get extra cents (unless all remainders are 0, in which case `restCents = 0` anyway because `distributed = rabattCent * totalSumme / totalSumme = rabattCent`... wait let me check).
+
+If all remainders are 0, then for each i, `rabattCent * summen[i]` is divisible by `totalSumme`. So `baseShares[i] = rabattCent * summen[i] / totalSumme`, and `distributed = sum(baseShares) = rabattCent * sum(summen) / totalSumme = rabattCent * totalSumme / totalSumme = rabattCent`. So `restCents = 0`. ✓
+
+So positions with `summen[i] = 0` will have `rabattProPosition[i] = 0` always. Good, no negative netto.
+
+Actually, let me reconsider. Can `rabattProPosition[i] > summen[i]`? Let's think...
+
+`baseShares[i] = floor(rabattCent * summen[i] / totalSumme)`. Since `rabattCent ≤ totalSumme`, we have `rabattCent * summen[i] / totalSumme ≤ summen[i]`. So `baseShares[i] ≤ summen[i]`. After adding at most 1, `rabattProPosition[i] ≤ summen[i] + 1`.
+
+Hmm, could `rabattProPosition[i] > summen[i]`? That would mean `baseShares[i] = summen[i]` and we add 1. `baseShares[i] = summen[i]` means `floor(rabattCent * summen[i] / totalSumme) = summen[i]`, which means `rabattCent * summen[i] / totalSumme ≥ summen[i]`, i.e., `rabattCent ≥ totalSumme`. Since `rabattCent ≤ totalSumme`, this means `rabattCent = totalSumme`.
+
+If `rabattCent = totalSumme`, then `rabattCent * summen[i] / totalSumme = summen[i]`, so `baseShares[i] = summen[i]` and `remainder = 0` for all i. `distributed = totalSumme = rabattCent`, so `restCents = 0`. No +1 is added. ✓
+
+So `rabattProPosition[i] ≤ summen[i]` always. Good.
+
+I think the solution is correct. Let me also make sure about the sorting for tax rates: "aufsteigend nach Satz" means ascending by tax rate. My sort does that. ✓
+
+Let me also consider: what if `positionen` is empty? Then `totalSumme = 0`, `rabattCent` must be 0 (or we'd throw). Result is empty arrays, 0, 0. Seems fine.
+
+I'm fairly confident the solution is correct. Let me write the final version.
+
+Oh wait, one more thing. The problem says "Rundungsfehler von Gleitkommazahlen dürfen das Ergebnis nicht verfälschen: 1,005 mal 100 Cent sind 101 Cent." This confirms my approach: `menge = 1.005`, `einzelpreisCent = 100`. `mengeMilli = round(1.005 * 1000) = round(1004.9999...) = 1005`. `product = 1005 * 100 = 100500`. `q = floor(100500/1000) = 100`. `r = 100500 - 100*1000 = 500`. `500 >= 500` → `101`. ✓
+
+If we naively did `Math.round(1.005 * 100)`, we'd get `Math.round(100.49999999999999) = 100`. Wrong! Our approach fixes this. ✓
+
+One last thought: I used `Math.floor(product / 1000)` for the integer division. For large products, could `product / 1000` be slightly off? Let me think... `product` is an integer ≤ 2^53. `product / 1000` is computed in float. The true quotient is `product / 1000` (a rational number). The float result is the nearest float to this true value. If the true quotient is exactly an integer (i.e., `product` is divisible by 1000), then the float is that exact integer (since integers up to 2^53 are exact floats). So `Math.floor` gives the correct answer.
+
+If the true quotient is not an integer, say `q + f` where `0 < f < 1`, then `Math.floor` of the nearest float to `q + f` could be wrong only if the float rounds up to exactly `q + 1`. This requires `q + f` to be closer to `q + 1` than to any other float. But since `q + f < q + 1` and `q + 1` is an exact float, the distance from `q + f` to `q + 1` is `1 - f > 0`. The float `q + f` has some error `ε` where `|ε| ≤ ulp(q+f)/2`. For `Math.floor` to be wrong, we'd need `q + f + ε ≥ q + 1`, i.e., `ε ≥ 1 - f`, i.e., `ulp(q+f)/2 ≥ 1 - f`. 
+
+`ulp(q+f)` is approximately `2^(e-52)` where `2^e ≤ q+f < 2^(e+1)`, so `ulp ≈ (q+f) * 2^-52`. We need `(q+f) * 2^-53 ≥ 1 - f`. For `q` around `2^52` and `f` very close to 0 (like `f = 1/1000`), this could potentially happen. But for the kind of values in this problem (prices in cents, quantities with 3 decimal places), the products won't be anywhere near `2^52`.
+
+I'll proceed with the current approach. It's correct for all practical values.
+
+Let me finalize the code.

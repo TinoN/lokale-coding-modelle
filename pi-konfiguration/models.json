@@ -1,0 +1,21 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "ollama": {
+      "baseUrl": "http://127.0.0.1:11434",
+      "api": "anthropic-messages",
+      "apiKey": "ollama",
+      "compat": {
+        "forceAdaptiveThinking": true
+      },
+      "models": [
+        {
+          "id": "qwen4:35b-a3b",
+          "reasoning": true,
+          "contextWindow": 131072,
+          "maxTokens": 40000
+        }
+      ]
+    }
+  }
+}

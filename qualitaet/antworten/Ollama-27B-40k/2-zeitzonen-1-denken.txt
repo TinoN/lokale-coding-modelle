@@ -1,0 +1,835 @@
+The user wants a TypeScript function that calculates weekly series appointments in a timezone without external libraries. Let me break down the requirements:
+
+1. **Input**: Start date, local time, IANA timezone, interval in weeks, count, and optional exceptions
+2. **Output**: Array of UTC timestamps in ISO format
+3. **Constraints**:
+   - Local time stays the same across DST transitions
+   - If local time doesn't exist (spring forward), shift forward by the gap length
+   - If local time occurs twice (fall back), use the earlier occurrence
+   - Must not depend on the machine's timezone
+   - Pure TypeScript, no external libraries
+   - Must run in Node 26 without compilation (only erasable type syntax)
+
+The key challenge is converting between local time in a given IANA timezone and UTC without external libraries.
+
+**Approach:**
+
+To convert a local time in a specific timezone to UTC without external libraries, I need to figure out the UTC offset for a given date in a given timezone.
+
+In Node.js (and modern JavaScript), I can use `Intl.DateTimeFormat` with a specific timezone to get the parts of a date in that timezone. The trick is:
+
+1. Given a local date and time in a timezone, I need to find the corresponding UTC instant.
+2. I can use `Intl.DateTimeFormat` with `timeZone` option to extract the UTC offset.
+
+The standard technique:
+- Create a Date object from the local components as if they were UTC
+- Use `Intl.DateTimeFormat` to get what those UTC components would look like in the target timezone
+- The difference gives us the offset
+- But this is circular... 
+
+Actually, the standard approach is:
+1. Take the local date/time components
+2. Create a Date as if it were UTC: `Date.UTC(year, month-1, day, hour, minute)`
+3. Use `Intl.DateTimeFormat` with the target timezone to format that UTC time and get the "wall clock" time it would show in that timezone
+4. The difference between the wall clock time and the original local time is the offset
+5. Adjust: `UTC = local_as_utc - offset`
+
+Wait, let me think more carefully.
+
+**Finding the UTC offset for a given date in a timezone:**
+
+The technique using `Intl.DateTimeFormat`:
+- Format a known UTC timestamp in the target timezone
+- Get the year, month, day, hour, minute from the formatted output
+- Compare with the same timestamp formatted in UTC
+- The difference is the offset
+
+But for our case, we're going the other direction: we have a local time and want to find the UTC instant.
+
+**Standard algorithm (iterative or binary search):**
+
+Actually, the most reliable approach without external libraries:
+
+1. Create a "guess" UTC timestamp by treating the local time as UTC
+2. Get the offset at that guess by formatting it in the target timezone
+3. Adjust: `actual_utc = local_as_utc - offset`
+4. Optionally iterate to handle edge cases
+
+For the offset calculation, I'll use `Intl.DateTimeFormat` to get the parts.
+
+Let me think about this more carefully:
+
+```
+function getTimezoneOffset(timezone: string, timestamp: number): number {
+  // Format the timestamp in the target timezone
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  });
+  
+  const parts = dtf.formatToParts(new Date(timestamp));
+  // Extract Y, M, D, h, m, s from parts
+  // Create a "local as UTC" timestamp
+  const localAsUtc = Date.UTC(Y, M-1, D, h, m, s);
+  // The offset is localAsUtc - timestamp (in ms)
+  // This gives us how much the timezone is ahead of UTC
+  return localAsUtc - timestamp;
+}
+```
+
+Then to convert local time to UTC:
+```
+function localToUtc(year, month, day, hour, minute, timezone): number {
+  // Initial guess: treat local as UTC
+  let utcGuess = Date.UTC(year, month-1, day, hour, minute);
+  
+  // Get offset at that guess
+  const offset = getTimezoneOffset(timezone, utcGuess);
+  
+  // Adjust
+  let utc = utcGuess - offset;
+  
+  // Verify and adjust if needed (for edge cases near DST)
+  const offset2 = getTimezoneOffset(timezone, utc);
+  if (offset2 !== offset) {
+    utc = utcGuess - offset2;
+  }
+  
+  return utc;
+}
+```
+
+Wait, but this has issues at DST boundaries. Let me think about the spring-forward and fall-back cases.
+
+**Spring forward (e.g., 02:30 doesn't exist in Berlin on March 29, 2026):**
+- The clock jumps from 02:00 to 03:00
+- So 02:30 local doesn't exist
+- We need to shift forward by the gap (1 hour) → 03:30 local
+- In UTC terms: 02:30 CET (UTC+1) would be 01:30 UTC, but at that time it's already CEST (UTC+2), so 03:30 local = 01:30 UTC... wait.
+- Actually: Before the transition, offset is +1. After, offset is +2.
+- 02:30 local doesn't exist. The gap is 1 hour. Shift to 03:30 local.
+- 03:30 CEST = 01:30 UTC.
+
+**Fall back (e.g., 01:30 occurs twice in Berlin on October 25, 2026):**
+- The clock jumps back from 03:00 to 02:00
+- So 02:30 local occurs twice (once in CEST, once in CET)
+- We want the earlier one: 02:30 CEST = 00:30 UTC
+
+**Algorithm for localToUtc:**
+
+The key insight: I need to handle the case where the local time doesn't exist or exists twice.
+
+For the "doesn't exist" case:
+- When I try to convert 02:30 to UTC, the initial guess gives me a UTC time.
+- When I format that UTC time back in the target timezone, I don't get 02:30 back.
+- Instead, I might get 03:30 (because the clock jumped forward).
+- In this case, I should accept the result (which corresponds to the shifted time).
+
+For the "occurs twice" case:
+- When I try to convert 02:30 to UTC, the initial guess might land in the "wrong" occurrence.
+- I want the earlier one (the one with the larger offset, i.e., the one before the clock goes back).
+
+Let me reconsider the algorithm:
+
+```
+function localToUtc(year, month, day, hour, minute, timezone): number {
+  // Treat local time as UTC to get initial guess
+  const guess = Date.UTC(year, month-1, day, hour, minute);
+  
+  // Get offset at the guess
+  const offset1 = getOffset(timezone, guess);
+  
+  // Adjust: the actual UTC is guess - offset
+  const utc = guess - offset1;
+  
+  // Check: format utc back in timezone, see if we get the same local time
+  const offset2 = getOffset(timezone, utc);
+  
+  if (offset1 === offset2) {
+    // No ambiguity, we're good
+    return utc;
+  }
+  
+  // There's a DST transition near here
+  // If offset1 > offset2 (spring forward): the local time doesn't exist
+  // The gap is offset1 - offset2
+  // We should shift forward: return utc + (offset1 - offset2)
+  // Actually, let me think again...
+  
+  // If offset1 < offset2 (fall back): the local time occurs twice
+  // We want the earlier occurrence (larger offset = summer time)
+  // So we should use offset1 (the one from the initial guess which is "later" in wall time but earlier in UTC)
+  
+  // Hmm, let me think differently.
+  
+  // At the guess (treating local as UTC):
+  // - offset1 is the offset at that UTC instant
+  // - If we compute utc = guess - offset1, then formatting utc in the timezone should give us back our local time
+  // - Unless we're in a gap or ambiguity
+  
+  // For spring forward (gap): offset decreases as we cross the boundary
+  //   guess is treated as if offset is the "before" offset
+  //   utc = guess - offset_before
+  //   But at that utc, the offset is actually offset_after (smaller)
+  //   So offset2 < offset1
+  //   The local time doesn't exist. We shift by (offset1 - offset2)
+  //   Return guess - offset2? No...
+  //   Actually: the "shifted" time is local + (offset1 - offset2)
+  //   In UTC: shifted_local_as_utc - offset_after = (guess + offset1 - offset2) - offset2
+  //   Hmm, that doesn't seem right either.
+  
+  // Let me think about a concrete example:
+  // Berlin, March 29, 2026: clock goes from 02:00 CET to 03:00 CEST
+  // offset_before = +1h, offset_after = +2h
+  // We want 02:30 local → doesn't exist → shift to 03:30 local
+  // 03:30 CEST = 01:30 UTC
+  // 
+  // guess = Date.UTC(2026, 2, 29, 2, 30) = some timestamp
+  // At that UTC timestamp, what's the offset in Berlin?
+  // 02:30 UTC on March 29 in Berlin... 
+  // The transition happens at 02:00 CET = 01:00 UTC
+  // So at 02:30 UTC, we're already in CEST, offset = +2h
+  // offset1 = +2h
+  // utc = guess - 2h = 00:30 UTC
+  // At 00:30 UTC on March 29, we're still in CET, offset = +1h
+  // offset2 = +1h
+  // So offset1 > offset2 → this is a fall-back situation? No...
+  
+  // I'm getting confused. Let me restart with a cleaner approach.
+  
+  // The standard approach:
+  // 1. Compute utc1 = guess - getOffset(timezone, guess)
+  // 2. Compute utc2 = guess - getOffset(timezone, utc1)
+  // 3. If utc1 === utc2, return utc1
+  // 4. If not, we're at a DST boundary
+  
+  // For gap (spring forward):
+  //   The local time doesn't exist
+  //   We want to shift forward by the gap amount
+  //   The gap = offset_before - offset_after (positive for spring forward in positive-offset zones)
+  //   Actually for Berlin: before = +1, after = +2, so the "gap" in local time is 1h
+  //   The shifted local time is 02:30 + 1h = 03:30
+  //   03:30 local in CEST (offset +2) = 01:30 UTC
+  //   
+  // Let's trace: guess = UTC(2026, 2, 29, 2, 30) = let's call it G
+  // getOffset(timezone, G): at G (which is 02:30 UTC), Berlin is in CEST (+2h)
+  //   So the local time at G is 04:30. The "offset" = local - UTC = 2h
+  //   utc1 = G - 2h = 00:30 UTC
+  // getOffset(timezone, utc1): at 00:30 UTC, Berlin is in CET (+1h)
+  //   offset = 1h
+  //   utc2 = G - 1h = 01:30 UTC
+  // utc1 !== utc2
+  // 
+  // At utc1 (00:30 UTC), the local time is 01:30 CET
+  // At utc2 (01:30 UTC), the local time is 03:30 CEST
+  // We wanted 02:30, which doesn't exist.
+  // The "shifted" time 03:30 corresponds to utc2 = 01:30 UTC ✓
+  
+  // For overlap (fall back):
+  //   Berlin, October 25, 2026: clock goes from 03:00 CEST to 02:00 CET
+  //   offset_before = +2h, offset_after = +1h
+  //   We want 02:30 local → occurs twice → use earlier (CEST, offset +2)
+  //   02:30 CEST = 00:30 UTC
+  //   
+  //   guess = UTC(2026, 9, 25, 2, 30) = G
+  //   getOffset(timezone, G): at G (02:30 UTC), Berlin is in CET (+1h)
+  //     offset = 1h
+  //     utc1 = G - 1h = 01:30 UTC
+  //   getOffset(timezone, utc1): at 01:30 UTC, Berlin is in CEST (+2h)
+  //     offset = 2h
+  //     utc2 = G - 2h = 00:30 UTC
+  //   utc1 !== utc2
+  //   
+  //   At utc1 (01:30 UTC), local is 02:30 CET
+  //   At utc2 (00:30 UTC), local is 02:30 CEST
+  //   We want the earlier occurrence = utc2 = 00:30 UTC ✓
+  
+  // So the algorithm is:
+  // 1. utc1 = guess - getOffset(timezone, guess)
+  // 2. utc2 = guess - getOffset(timezone, utc1)
+  // 3. If utc1 === utc2, return utc1
+  // 4. If utc2 < utc1: we're in a fall-back overlap → return utc2 (earlier)
+  // 5. If utc2 > utc1: we're in a spring-forward gap → return utc2 (shifted forward)
+  
+  // Wait, let me verify case 4:
+  // Fall back: utc2 = 00:30, utc1 = 01:30. utc2 < utc1 → return utc2 ✓
+  // Spring forward: utc1 = 00:30, utc2 = 01:30. utc2 > utc1 → return utc2 ✓
+  
+  // So in both cases, we return utc2! That simplifies things.
+  // Actually wait, is that always true? Let me think...
+  
+  // For spring forward: the local time doesn't exist, and the "shifted" time
+  // (local + gap) maps to utc2. Since the gap is positive (clock jumps forward),
+  // utc2 > utc1.
+  
+  // For fall back: we want the earlier occurrence. The earlier occurrence in UTC
+  // is the one with the larger offset (summer time), which is utc2.
+  // Since offset2 > offset1 in this case, utc2 = guess - offset2 < guess - offset1 = utc1.
+  // So utc2 < utc1, and we return utc2.
+  
+  // In both cases, returning utc2 gives the correct answer!
+  // So the algorithm is simply:
+  // 1. utc = guess - getOffset(timezone, guess)
+  // 2. utc = guess - getOffset(timezone, utc)
+  // 3. Return utc
+  
+  // But wait, do we need a third iteration? Let me think about edge cases...
+  // The transition happens at a specific moment. If guess is very close to the transition,
+  // one iteration might not be enough. But for typical cases, two iterations should suffice.
+  // Actually, for safety, we could iterate until convergence, but two iterations
+  // should be sufficient for most practical cases.
+  
+  // Actually, let me reconsider. The two-step approach:
+  // Step 1: utc1 = guess - offset(guess)
+  // Step 2: utc2 = guess - offset(utc1)
+  // 
+  // If offset(utc1) === offset(guess), then utc1 = utc2 and we're done.
+  // If they differ, it means there's a transition between utc1 and guess.
+  // In that case, utc2 is the correct answer (as shown above).
+  // 
+  // But what if there's a transition between utc1 and utc2? That would be extremely
+  // unusual (two transitions within an hour), so we can ignore it.
+  
+  // Actually, I realize I should be more careful. Let me re-examine:
+  // 
+  // The "offset" I'm computing is: (local_time_as_utc - utc_instant)
+  // In other words, offset = how much the local clock is ahead of UTC
+  // 
+  // getOffset(tz, instant) returns the offset at that instant
+  // 
+  // For Berlin in summer: offset = +2h
+  // For Berlin in winter: offset = +1h
+  // 
+  // guess = Date.UTC(year, month-1, day, hour, minute)
+  // This is the timestamp you get if you interpret the local time as UTC
+  // 
+  // The true UTC instant is: guess - offset
+  // 
+  // OK so my algorithm seems correct. Let me now think about implementation details.
+  
+  // For getOffset, I need to use Intl.DateTimeFormat to get the wall clock time
+  // in the target timezone for a given UTC instant, then compute the difference.
+  
+  // Let me also think about the "hour12: false" issue. In some environments,
+  // hour '2-digit' with hour12: false can give '24' for midnight instead of '00'.
+  // I should handle that.
+  
+  // Also, for the initial guess, I should be careful about the date.
+  // If the local time is 02:30 on a date that might not exist (like Feb 30),
+  // Date.UTC will just roll over to the next month. But the problem statement
+  // says the start date is valid, and we're adding weeks, so dates should be valid.
+```
+
+Now, let me think about the overall structure:
+
+1. Parse the start date and time
+2. For each appointment (start + n * interval weeks):
+   a. Compute the local date (start date + n * interval * 7 days)
+   b. Convert local date+time to UTC using the timezone
+   c. Check if this date is in the exceptions list
+   d. If not, add to results
+3. Return the results
+
+Wait, the exceptions are dates that are skipped. So I need to generate `anzahl` appointments (before removing exceptions), then remove the ones that are in the exceptions list.
+
+Actually, re-reading: "Zahl der Termine vor Abzug der Ausnahmen" - so `anzahl` is the number before removing exceptions. So I generate `anzahl` dates, then filter out the exceptions.
+
+Wait, but that means the output might have fewer than `anzahl` items. Let me re-read...
+
+"anzahl: Zahl der Termine vor Abzug der Ausnahmen" - Number of appointments before deducting exceptions.
+
+So I generate `anzahl` appointments at the regular interval, then remove any that fall on exception dates. The result has at most `anzahl` items.
+
+Now, for computing the local dates:
+- Start date is given as 'YYYY-MM-DD'
+- Each subsequent date is start + n * interval * 7 days
+- I need to add days to a date. I can do this by working with the date components directly (no timezone needed for date arithmetic).
+
+Actually, for adding days to a date, I can use a simple approach:
+- Parse the date into year, month, day
+- Convert to a "day number" or use Date.UTC to create a timestamp
+- Add the number of days
+- Convert back to year, month, day
+
+But I need to be careful: the dates are "Ortsdatum" (local dates). Adding weeks to a local date is just calendar arithmetic, independent of timezone.
+
+Let me use a simple approach:
+- Parse 'YYYY-MM-DD' into year, month, day
+- Create a UTC timestamp for that date (just for arithmetic): Date.UTC(year, month-1, day)
+- Add n * interval * 7 days
+- Extract the year, month, day from the result
+
+This works because we're just doing date arithmetic in a "proleptic Gregorian calendar" sense.
+
+Now for the `getOffset` function:
+
+```typescript
+function getTimezoneOffsetMinutes(timezone: string, utcMs: number): number {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  });
+  
+  const parts = dtf.formatToParts(new Date(utcMs));
+  const year = parseInt(parts.find(p => p.type === 'year')!.value);
+  const month = parseInt(parts.find(p => p.type === 'month')!.value);
+  const day = parseInt(parts.find(p => p.type === 'day')!.value);
+  let hour = parseInt(parts.find(p => p.type === 'hour')!.value);
+  const minute = parseInt(parts.find(p => p.type === 'minute')!.value);
+  const second = parseInt(parts.find(p => p.type === 'second')!.value);
+  
+  // Handle the 24:00 → 00:00 issue
+  if (hour === 24) hour = 0;
+  
+  const asUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  return (asUtc - utcMs) / 60000; // in minutes
+}
+```
+
+Then `localToUtc`:
+```typescript
+function localToUtcMs(year: number, month: number, day: number, hour: number, minute: number, timezone: string): number {
+  const guess = Date.UTC(year, month - 1, day, hour, minute);
+  const offset1 = getTimezoneOffsetMinutes(timezone, guess);
+  const utc1 = guess - offset1 * 60000;
+  const offset2 = getTimezoneOffsetMinutes(timezone, utc1);
+  const utc2 = guess - offset2 * 60000;
+  return utc2; // as discussed, utc2 is always the correct answer
+}
+```
+
+Wait, I need to double-check my earlier analysis. Let me redo it with the "minutes" version:
+
+For Berlin spring forward (March 29, 2026):
+- offset before: +60 min (CET)
+- offset after: +120 min (CEST)
+- Local time: 02:30
+
+- guess = Date.UTC(2026, 2, 29, 2, 30)
+- At guess (02:30 UTC), Berlin is in CEST, so local time shows 04:30
+  - asUtc = Date.UTC(2026, 2, 29, 4, 30) = guess + 120 min
+  - offset1 = (asUtc - guess) / 60000 = 120 min
+- utc1 = guess - 120*60000 = 00:30 UTC
+- At utc1 (00:30 UTC), Berlin is in CET, so local time shows 01:30
+  - asUtc = Date.UTC(2026, 2, 29, 1, 30) = utc1 + 60 min
+  - offset2 = (asUtc - utc1) / 60000 = 60 min
+- utc2 = guess - 60*60000 = 01:30 UTC
+- At 01:30 UTC, Berlin is in CEST, local time is 03:30 ✓ (shifted from 02:30 by 1 hour)
+
+For Berlin fall back (October 25, 2026):
+- offset before: +120 min (CEST)
+- offset after: +60 min (CET)
+- Local time: 02:30
+
+- guess = Date.UTC(2026, 9, 25, 2, 30)
+- At guess (02:30 UTC), Berlin is in CET, so local time shows 03:30
+  - asUtc = Date.UTC(2026, 9, 25, 3, 30) = guess + 60 min
+  - offset1 = 60 min
+- utc1 = guess - 60*60000 = 01:30 UTC
+- At utc1 (01:30 UTC), Berlin is in CEST, so local time shows 03:30
+  - asUtc = Date.UTC(2026, 9, 25, 3, 30) = utc1 + 120 min
+  - offset2 = 120 min
+- utc2 = guess - 120*60000 = 00:30 UTC
+- At 00:30 UTC, Berlin is in CEST, local time is 02:30 ✓ (earlier occurrence)
+
+Great, the algorithm works.
+
+Now, one concern: what about the `hour` value of 24? In some environments, `Intl.DateTimeFormat` with `hour12: false` might return '24' for midnight. I should handle that.
+
+Also, I need to make sure I'm using the right locale. 'en-US' should work, but let me use a more neutral approach.
+
+Actually, there's another issue: the `formatToParts` might return different key names depending on the environment. Let me use a more robust approach.
+
+Let me also think about whether I need to handle the case where `formatToParts` might not include all parts. In modern Node.js, it should be fine.
+
+Now, for the "eremovable type syntax" constraint:
+- No `enum`
+- No `namespace`
+- No parameter properties in constructors
+- Only `interface`, `type`, type annotations, generics, etc.
+
+Since this is a single function file, I don't need classes or interfaces really. Just type annotations on the function signature.
+
+Let me also think about edge cases:
+- What if `anzahl` is 0? Return empty array.
+- What if `anzahl` is negative? Probably return empty array or handle gracefully.
+- The exceptions are checked by date string comparison.
+
+Let me also think about the date arithmetic. Adding N weeks to a date:
+- I can use `Date.UTC(year, month-1, day)` to get a timestamp
+- Add N * 7 * 24 * 60 * 60 * 1000 ms
+- Extract Y, M, D from the result using `getUTCFullYear()`, `getUTCMonth()`, `getUTCDate()`
+
+This is safe because we're just doing arithmetic on UTC timestamps, and the date components we extract are "proleptic Gregorian" which is what we want for calendar dates.
+
+Wait, actually there's a subtle issue. `Date.UTC(year, month-1, day)` creates a timestamp for midnight UTC on that date. Adding days to this and extracting components gives us the correct calendar date, as long as we're not crossing a DST boundary in UTC (which never happens, since UTC has no DST). So this is safe.
+
+Let me now write the complete function:
+
+```typescript
+export function serientermine(s: {
+  startDatum: string;
+  uhrzeit: string;
+  zeitzone: string;
+  intervallWochen: number;
+  anzahl: number;
+  ausnahmen?: string[];
+}): string[] {
+  // Parse start date
+  const [startYear, startMonth, startDay] = s.startDatum.split('-').map(Number);
+  const [hour, minute] = s.uhrzeit.split(':').map(Number);
+  
+  // Create a set of exception dates for O(1) lookup
+  const ausnahmenSet = new Set(s.ausnahmen ?? []);
+  
+  // Base timestamp for the start date (UTC, just for date arithmetic)
+  const baseDateMs = Date.UTC(startYear, startMonth - 1, startDay);
+  
+  const results: string[] = [];
+  
+  for (let i = 0; i < s.anzahl; i++) {
+    // Compute the date for this appointment
+    const dateMs = baseDateMs + i * s.intervallWochen * 7 * 86400000;
+    const d = new Date(dateMs);
+    const year = d.getUTCFullYear();
+    const month = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    
+    // Format the date string for exception checking
+    const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    
+    // Check if this date is an exception
+    if (ausnahmenSet.has(dateStr)) {
+      continue;
+    }
+    
+    // Convert local time to UTC
+    const utcMs = localToUtcMs(year, month, day, hour, minute, s.zeitzone);
+    results.push(new Date(utcMs).toISOString());
+  }
+  
+  return results;
+}
+
+function getTimezoneOffsetMinutes(timezone: string, utcMs: number): number {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  
+  const parts = dtf.formatToParts(new Date(utcMs));
+  let year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  
+  for (const part of parts) {
+    switch (part.type) {
+      case 'year': year = parseInt(part.value, 10); break;
+      case 'month': month = parseInt(part.value, 10); break;
+      case 'day': day = parseInt(part.value, 10); break;
+      case 'hour': hour = parseInt(part.value, 10); break;
+      case 'minute': minute = parseInt(part.value, 10); break;
+      case 'second': second = parseInt(part.value, 10); break;
+    }
+  }
+  
+  // Handle 24:00 → 00:00
+  if (hour === 24) hour = 0;
+  
+  const asUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  return Math.round((asUtc - utcMs) / 60000);
+}
+
+function localToUtcMs(year: number, month: number, day: number, hour: number, minute: number, timezone: string): number {
+  const guess = Date.UTC(year, month - 1, day, hour, minute);
+  const offset1 = getTimezoneOffsetMinutes(timezone, guess);
+  const utc1 = guess - offset1 * 60000;
+  const offset2 = getTimezoneOffsetMinutes(timezone, utc1);
+  if (offset1 === offset2) {
+    return utc1;
+  }
+  return guess - offset2 * 60000;
+}
+```
+
+Wait, I need to double-check: in the case where offset1 === offset2, utc1 = guess - offset1*60000, and utc2 = guess - offset2*60000 = guess - offset1*60000 = utc1. So returning utc1 or utc2 is the same.
+
+In the case where they differ, I return `guess - offset2 * 60000` which is utc2. As I showed earlier, this gives the correct answer for both spring-forward and fall-back cases.
+
+Actually, I realize I can simplify: just always return `guess - offset2 * 60000` (i.e., utc2). But the early return for the common case is a minor optimization.
+
+Let me also think about potential issues:
+1. The `Intl.DateTimeFormat` might not be available in all environments, but in Node 26 it definitely is.
+2. The `formatToParts` API is standard.
+3. The `hour12: false` with the '24' issue is handled.
+
+One more thing: the problem says "ohne externe Bibliotheken" and "nur entfernbare Typ-Syntax". Since I'm only using `export function` with type annotations, this should be fine. No enums, namespaces, or parameter properties.
+
+Actually, wait - I should double-check if `new Set(s.ausnahmen ?? [])` uses any non-erasable syntax. `??` is a runtime operator, not a type feature, so it's fine. `Set` is a runtime object. All good.
+
+Let me also consider: what if the `zeitzone` string is invalid? The `Intl.DateTimeFormat` will throw. I'll let it throw since the problem doesn't specify error handling.
+
+What about `intervallWochen` being 0 or negative? The problem says "1 = jede Woche, 2 = alle zwei Wochen", so presumably it's always positive. I'll assume it is.
+
+What about `anzahl` being 0 or negative? I'll just return an empty array (the for loop won't execute).
+
+Let me also make sure the output format is correct: `Date.prototype.toISOString()` gives 'YYYY-MM-DDTHH:MM:SS.sssZ'. The problem says "UTC-Zeitpunkte im Format von Date.prototype.toISOString()", so this is exactly what we want.
+
+One more thought: should I create the `Intl.DateTimeFormat` once and reuse it, or create a new one each time? For performance, I could cache it, but for correctness it doesn't matter. Since the function might be called with different timezones, I'll create it inside the helper function. Actually, I could pass it as a parameter or create it once in the main function. Let me create it once in the main function and pass it to the helper.
+
+Actually, for simplicity and since the problem doesn't mention performance, I'll just create it in the helper function. Or better yet, I'll create it once and pass it around.
+
+Hmm, but `getTimezoneOffsetMinutes` is called twice per appointment, and `localToUtcMs` is called once per appointment. Creating the formatter once would be more efficient. Let me restructure:
+
+```typescript
+export function serientermine(s: { ... }): string[] {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: s.zeitzone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  
+  // ... use dtf in the offset calculation
+}
+```
+
+This is cleaner. Let me restructure the code.
+
+Actually, let me also think about whether I need `second` in the format. The problem specifies time as 'HH:MM', so seconds are always 0. Including seconds in the offset calculation is fine (it'll always be 0), but I could omit it. I'll keep it for robustness.
+
+Wait, actually there might be an issue with some timezones that have half-hour or quarter-hour offsets (like India UTC+5:30, or Nepal UTC+5:45). My offset calculation using `asUtc - utcMs` should handle this correctly since it computes the exact difference.
+
+Let me also think about whether `formatToParts` might return the year as a 2-digit string for years before 1000 or something. For modern dates (2000+), this shouldn't be an issue. And with `year: 'numeric'`, it should always be 4 digits.
+
+One more edge case: what about the `era` part? Some formats might include it. I'm ignoring it in my switch, so it's fine.
+
+Let me finalize the code:
+
+```typescript
+export function serientermine(s: {
+  startDatum: string;
+  uhrzeit: string;
+  zeitzone: string;
+  intervallWochen: number;
+  anzahl: number;
+  ausnahmen?: string[];
+}): string[] {
+  const [startYear, startMonth, startDay] = s.startDatum.split('-').map(Number) as [number, number, number];
+  const [uhr, min] = s.uhrzeit.split(':').map(Number) as [number, number];
+
+  const ausnahmen = new Set(s.ausnahmen ?? []);
+  const baseMs = Date.UTC(startYear, startMonth - 1, startDay);
+
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: s.zeitzone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+
+  function offsetMinutes(utcMs: number): number {
+    const parts = dtf.formatToParts(new Date(utcMs));
+    let y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+    for (const p of parts) {
+      switch (p.type) {
+        case 'year': y = +p.value; break;
+        case 'month': mo = +p.value; break;
+        case 'day': d = +p.value; break;
+        case 'hour': h = +p.value; break;
+        case 'minute': mi = +p.value; break;
+        case 'second': se = +p.value; break;
+      }
+    }
+    if (h === 24) h = 0;
+    return Math.round((Date.UTC(y, mo - 1, d, h, mi, se) - utcMs) / 60000);
+  }
+
+  function toUtc(y: number, mo: number, d: number): number {
+    const guess = Date.UTC(y, mo - 1, d, uhr, min);
+    const off1 = offsetMinutes(guess);
+    const utc1 = guess - off1 * 60000;
+    const off2 = offsetMinutes(utc1);
+    return off1 === off2 ? utc1 : guess - off2 * 60000;
+  }
+
+  const result: string[] = [];
+  const DAY = 86400000;
+
+  for (let i = 0; i < s.anzahl; i++) {
+    const dateMs = baseMs + i * s.intervallWochen * 7 * DAY;
+    const dt = new Date(dateMs);
+    const y = dt.getUTCFullYear();
+    const mo = dt.getUTCMonth() + 1;
+    const d = dt.getUTCDate();
+
+    const key = `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    if (ausnahmen.has(key)) continue;
+
+    result.push(new Date(toUtc(y, mo, d)).toISOString());
+  }
+
+  return result;
+}
+```
+
+Hmm, wait. Let me reconsider the `map(Number)` call. In TypeScript, `.map(Number)` returns `number[]`, not `[number, number, number]`. I'm using a type assertion `as [number, number, number]` to make the destructuring work. This is erasable type syntax, so it's fine.
+
+Actually, I can also just use:
+```typescript
+const parts = s.startDatum.split('-');
+const startYear = Number(parts[0]);
+const startMonth = Number(parts[1]);
+const startDay = Number(parts[2]);
+```
+
+This is cleaner and avoids the type assertion. Let me use this approach.
+
+Also, `+p.value` is a shortcut for `Number(p.value)`. Both are fine.
+
+Let me also double-check: does `Date.prototype.toISOString()` always produce the right format? Yes, it produces 'YYYY-MM-DDTHH:MM:SS.sssZ' in UTC.
+
+One more thing: the problem says "Das Ergebnis darf nicht von der Zeitzone des Rechners abhängen." My implementation doesn't use `new Date()` without arguments or any local-time-dependent method. The `Intl.DateTimeFormat` with an explicit `timeZone` option is independent of the system timezone. `Date.UTC` is also independent. `getUTCFullYear()`, `getUTCMonth()`, `getUTCDate()` are all UTC-based. So we're good.
+
+Let me also verify: `new Date(utcMs).toISOString()` is independent of the system timezone. Yes, `toISOString()` always produces UTC.
+
+I think the solution is complete. Let me write the final version.
+
+Actually, one more thought: I should make sure the `offsetMinutes` function handles the case where the `Intl.DateTimeFormat` returns parts in an unexpected order or with unexpected keys. Using a switch statement that handles each type independently is robust against ordering issues.
+
+Also, I want to make sure about the `hour` field. With `hour12: false` and `hour: '2-digit'`, the hour should be 0-23 (or possibly 24 for midnight in some implementations). The `if (h === 24) h = 0;` handles this.
+
+But wait, there's another subtlety: in some implementations, `hourCycle` might need to be set. The `hour12: false` option should imply `hourCycle: 'h23'`, but to be safe, I could also set `hourCycle: 'h23'` explicitly. However, `hourCycle` might not be supported in older environments. In Node 26, it should be fine. Let me add it for robustness.
+
+Actually, looking at the MDN docs, `hour12: false` is equivalent to `hourCycle: 'h23'` in most implementations. But some might differ. Let me just use `hour12: false` since it's more widely supported.
+
+Hmm, actually there's a known issue: in some ICU versions, `hour12: false` with `hour: '2-digit'` can still produce '24' for midnight. The `if (h === 24) h = 0;` handles this.
+
+I think my solution is solid. Let me write the final version.
+
+Wait, I also want to reconsider: should I use `+p.value` or `parseInt(p.value, 10)`? The `+` operator with a string that's a valid number should work fine. `parseInt` is also fine. I'll use `+` for brevity.
+
+Actually, one more concern: what if `formatToParts` returns the hour as '00' but as a string with leading zeros? `+'00'` is 0, so that's fine.
+
+What about the year? For years 2000+, it should be a 4-digit string like '2026'. `+'2026'` is 2026. Fine.
+
+OK, I'm confident the solution is correct. Let me write the final version.
+
+Let me also think about whether there are any issues with the `map(Number)` approach vs manual parsing. Using `split('-')` and `Number()` is perfectly fine.
+
+Final version:
+
+```typescript
+export function serientermine(s: {
+  startDatum: string;
+  uhrzeit: string;
+  zeitzone: string;
+  intervallWochen: number;
+  anzahl: number;
+  ausnahmen?: string[];
+}): string[] {
+  const startDateParts = s.startDatum.split('-');
+  const startYear = Number(startDateParts[0]);
+  const startMonth = Number(startDateParts[1]);
+  const startDay = Number(startDateParts[2]);
+
+  const timeParts = s.uhrzeit.split(':');
+  const uhr = Number(timeParts[0]);
+  const min = Number(timeParts[1]);
+
+  const ausnahmen = new Set(s.ausnahmen ?? []);
+  const baseMs = Date.UTC(startYear, startMonth - 1, startDay);
+  const MS_PER_DAY = 86_400_000;
+
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone: s.zeitzone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+
+  function offsetMinutes(utcMs: number): number {
+    const parts = dtf.formatToParts(new Date(utcMs));
+    let y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+    for (const p of parts) {
+      switch (p.type) {
+        case "year": y = +p.value; break;
+        case "month": mo = +p.value; break;
+        case "day": d = +p.value; break;
+        case "hour": h = +p.value; break;
+        case "minute": mi = +p.value; break;
+        case "second": se = +p.value; break;
+      }
+    }
+    if (h === 24) h = 0;
+    return Math.round((Date.UTC(y, mo - 1, d, h, mi, se) - utcMs) / 60000);
+  }
+
+  function toUtc(y: number, mo: number, d: number): number {
+    const guess = Date.UTC(y, mo - 1, d, uhr, min);
+    const off1 = offsetMinutes(guess);
+    const utc1 = guess - off1 * 60000;
+    const off2 = offsetMinutes(utc1);
+    return off1 === off2 ? utc1 : guess - off2 * 60000;
+  }
+
+  const result: string[] = [];
+
+  for (let i = 0; i < s.anzahl; i++) {
+    const dateMs = baseMs + i * s.intervallWochen * 7 * MS_PER_DAY;
+    const dt = new Date(dateMs);
+    const y = dt.getUTCFullYear();
+    const mo = dt.getUTCMonth() + 1;
+    const d = dt.getUTCDate();
+
+    const key = `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    if (ausnahmen.has(key)) continue;
+
+    result.push(new Date(toUtc(y, mo, d)).toISOString());
+  }
+
+  return result;
+}
+```
+
+This looks good. Let me verify once more that all the requirements are met:
+
+1. ✅ Weekly series appointments in a timezone
+2. ✅ No external libraries
+3. ✅ Local time stays the same across DST transitions
+4. ✅ Non-existent local time (spring forward) is shifted forward by the gap
+5. ✅ Ambiguous local time (fall back) uses the earlier occurrence
+6. ✅ Independent of the machine's timezone
+7. ✅ Output is UTC timestamps in ISO format
+8. ✅ Only erasable type syntax (type annotations on the function signature)
+9. ✅ No enum, namespace, or parameter properties
+
+I'm satisfied with this solution. Let me present it.

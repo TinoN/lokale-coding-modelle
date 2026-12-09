@@ -1,0 +1,14 @@
+import { t, gleich, los } from '../helfer.ts';
+import { serientermine as f } from './loesung.ts';
+const b = { zeitzone: 'Europe/Berlin', intervallWochen: 1 };
+t('Winterzeit', () => gleich(f({ ...b, startDatum: '2026-01-05', uhrzeit: '09:00', anzahl: 2 }), ['2026-01-05T08:00:00.000Z', '2026-01-12T08:00:00.000Z']));
+t('ueber die Umstellung auf Sommerzeit', () => gleich(f({ ...b, startDatum: '2026-03-23', uhrzeit: '09:00', anzahl: 2 }), ['2026-03-23T08:00:00.000Z', '2026-03-30T07:00:00.000Z']));
+t('ueber die Umstellung auf Winterzeit', () => gleich(f({ ...b, startDatum: '2026-10-19', uhrzeit: '09:00', anzahl: 2 }), ['2026-10-19T07:00:00.000Z', '2026-10-26T08:00:00.000Z']));
+t('alle zwei Wochen, Ausnahme zaehlt zur Anzahl', () => gleich(f({ ...b, intervallWochen: 2, startDatum: '2026-05-04', uhrzeit: '14:30', anzahl: 3, ausnahmen: ['2026-05-18'] }), ['2026-05-04T12:30:00.000Z', '2026-06-01T12:30:00.000Z']));
+t('fehlende Ortszeit', () => gleich(f({ ...b, startDatum: '2026-03-29', uhrzeit: '02:30', anzahl: 1 }), ['2026-03-29T01:30:00.000Z']));
+t('doppelte Ortszeit', () => gleich(f({ ...b, startDatum: '2026-10-25', uhrzeit: '02:30', anzahl: 1 }), ['2026-10-25T00:30:00.000Z']));
+t('doppelte Ortszeit westlich von UTC', () => gleich(f({ ...b, zeitzone: 'America/New_York', startDatum: '2026-11-01', uhrzeit: '01:30', anzahl: 1 }), ['2026-11-01T05:30:00.000Z']));
+t('fehlende Ortszeit westlich von UTC', () => gleich(f({ ...b, zeitzone: 'America/New_York', startDatum: '2026-03-08', uhrzeit: '02:30', anzahl: 1 }), ['2026-03-08T07:30:00.000Z']));
+t('Luecke von 30 Minuten', () => gleich(f({ ...b, zeitzone: 'Australia/Lord_Howe', startDatum: '2026-10-04', uhrzeit: '02:15', anzahl: 1 }), ['2026-10-03T15:45:00.000Z']));
+t('Ausnahme am Ortsdatum, nicht am UTC-Datum', () => gleich(f({ ...b, startDatum: '2026-06-02', uhrzeit: '00:30', anzahl: 2, ausnahmen: ['2026-06-02'] }), ['2026-06-08T22:30:00.000Z']));
+los();

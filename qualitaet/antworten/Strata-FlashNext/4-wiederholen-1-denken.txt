@@ -1,0 +1,386 @@
+Let me analyze the requirements carefully:
+
+1. `versuch` starts at 1. If `versuche < 1`, reject with `RangeError`.
+2. Wait after n-th failure: `basisMs * 2^(n-1)`, capped at `maxMs`. If error has `retryAfterMs` (a number), use that exact value even if it exceeds `maxMs`.
+3. After the last attempt, throw the last error immediately without waiting.
+4. If `sollWiederholen` returns `false`, throw the error immediately.
+5. If `signal` is already aborted, don't call `aktion`. Reject with `signal.reason`.
+6. If aborted during waiting, stop waiting immediately. Reject with `signal.reason`.
+7. If aborted while `aktion` is running, wait for it to finish. If it succeeds, count the result. If it fails, reject with `signal.reason`.
+8. No event listeners on signal or timers should remain after completion.
+
+Let me think about the implementation:
+
+```ts
+export async function wiederhole<T>(
+  aktion: (versuch: number) => Promise<T>,
+  opt: {
+    versuche: number;
+    basisMs: number;
+    maxMs: number;
+    signal?: AbortSignal;
+    sollWiederholen?: (fehler: unknown, versuch: number) => boolean;
+  }
+): Promise<T>
+```
+
+Algorithm:
+- Check `versuche < 1` → throw RangeError
+- Check if signal is already aborted → reject with signal.reason
+- Loop from versuch = 1 to opt.versuche:
+  - If signal is aborted (before calling aktion) → reject with signal.reason
+  - Call `aktion(versuch)` and wait for it
+    - If it succeeds:
+      - Return the result (but if signal was aborted during this, still return the result per requirement 7)
+      - Wait, re-reading: "Gelingt sie, zählt das Ergebnis." So if aborted during aktion but aktion succeeds, return the result.
+    - If it fails:
+      - If this is the last attempt, throw the error (without waiting)
+      - If `sollWiederholen` returns false, throw the error
+      - If signal is aborted (aborted during aktion's execution), reject with signal.reason
+      - Calculate wait time
+      - Wait with abort support
+      - If aborted during wait, reject with signal.reason
+
+Wait, let me re-read requirement 5 and 7 more carefully:
+
+"Ist `signal` schon abgebrochen, wird `aktion` nicht aufgerufen." - Before calling aktion, check if signal is aborted.
+
+"Wird abgebrochen, während `aktion` läuft, wird deren Ende abgewartet. Gelingt sie, zählt das Ergebnis. Scheitert sie, wird mit `signal.reason` abgelehnt." - If aborted while aktion is running, wait for it. If success → return result. If failure → reject with signal.reason.
+
+So the logic for a failed attempt:
+1. If last attempt → throw the error
+2. If sollWiederholen returns false → throw the error
+3. If signal is aborted (could have been aborted during aktion) → reject with signal.reason
+4. Wait, then continue to next attempt
+
+Wait, for requirement 3: "Nach dem letzten Versuch wird sofort der letzte Fehler geworfen, ohne zu warten." This means even if signal is aborted during the last attempt, we throw the last error? Let me re-read...
+
+Actually, I think the order matters. Let me reconsider:
+
+After `aktion` fails on attempt n:
+- If n == versuche (last attempt): throw the error immediately (no waiting, regardless of signal state)
+- Else if sollWiederholen returns false: throw the error immediately
+- Else if signal is aborted: reject with signal.reason
+- Else: calculate wait time, wait (handling abort during wait)
+
+Wait, but requirement 7 says "Scheitert sie, wird mit `signal.reason` abgelehnt." This seems to be a general rule. But requirement 3 says after the last attempt, throw the last error. These could conflict.
+
+I think requirement 7 is about non-last attempts. On the last attempt, requirement 3 takes precedence - throw the error.
+
+Actually, let me re-read requirement 7: "Wird abgebrochen, während `aktion` läuft, wird deren Ende abgewartet. Gelingt sie, zählt das Ergebnis. Scheitert sie, wird mit `signal.reason` abgelehnt."
+
+I think this is specifically about the case where the signal is aborted WHILE aktion is running. In that case:
+- If aktion succeeds → return result
+- If aktion fails → reject with signal.reason (not the original error)
+
+But requirement 3 says after the last attempt, throw the last error. I think requirement 3 is about the normal flow (no abort), and requirement 7 is about the abort case.
+
+Let me reconsider: if we're on the last attempt AND the signal is aborted during it, and it fails - what happens? I think requirement 7 takes precedence: reject with signal.reason. Because the abort happened during aktion.
+
+Actually wait - "Gelingt sie, zählt das Ergebnis" means even on the last attempt, if aborted during aktion and it succeeds, return the result. And "Scheitert sie, wird mit signal.reason abgelehnt" means even on the last attempt, if aborted during aktion and it fails, reject with signal.reason.
+
+But requirement 3 says "Nach dem letzten Versuch wird sofort der letzte Fehler geworfen, ohne zu warten." - This seems to assume no abort. If there's an abort, requirement 7 overrides.
+
+Let me structure the logic:
+
+```
+for versuch = 1 to versuche:
+  // Check signal before calling aktion
+  if signal?.aborted → reject with signal.reason
+  
+  try:
+    result = await aktion(versuch)
+    return result  // If aborted during this, still return (requirement 7: "Gelingt sie, zählt das Ergebnis")
+  catch (fehler):
+    // Check if signal was aborted during aktion
+    if signal?.aborted → reject with signal.reason
+    
+    // Last attempt?
+    if versuch === versuche → throw fehler
+    
+    // sollWiederholen?
+    if sollWiederholen && !sollWiederholen(fehler, versuch) → throw fehler
+    
+    // Calculate wait
+    let wartezeit: number
+    if typeof fehler?.retryAfterMs === 'number':
+      wartezeit = fehler.retryAfterMs
+    else:
+      wartezeit = min(basisMs * 2^(versuch-1), maxMs)
+    
+    // Wait with abort support
+    await wartezeit with abort → if aborted, reject with signal.reason
+```
+
+Wait, but if the signal was aborted during aktion and aktion failed, I reject with signal.reason. But what about requirement 3? "Nach dem letzten Versuch wird sofort der letzte Fehler geworfen" - I think this is specifically about the non-abort case.
+
+Let me re-read requirement 3 again: "Nach dem letzten Versuch wird sofort der letzte Fehler geworfen, ohne zu warten." This says "without waiting" - it's about not waiting before throwing. It doesn't say anything about abort. So if the signal is aborted, the abort rule (requirement 7) takes precedence.
+
+OK, I think my logic above is correct.
+
+Now for the wait function with abort:
+
+```ts
+function warte(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>;
+    let onAbort: (() => void) | undefined;
+    
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (onAbort && signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    
+    if (signal) {
+      onAbort = () => {
+        cleanup();
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', onAbort);
+    }
+  });
+}
+```
+
+This ensures no timers or listeners remain after completion.
+
+Now let me also think about edge cases:
+- `versuche < 1`: RangeError. Should I throw synchronously or return a rejected promise? Since the function is async, it will return a rejected promise either way. I'll just throw at the beginning.
+
+- The `retryAfterMs` property: I need to check if the error object has a numeric `retryAfterMs` property. The error could be anything (`unknown`), so I need to check if it's an object with that property.
+
+Let me also consider: if `signal` is provided but not yet aborted, and it becomes aborted during the wait. The wait should be cancelled and we reject with `signal.reason`.
+
+What about the case where signal is aborted between the check before calling aktion and the actual call? Since this is single-threaded JS, this can't really happen between synchronous statements, but it could happen between the check and when we actually start awaiting (if there's a microtask boundary). But since we check immediately before calling aktion, this should be fine.
+
+Actually, wait. Let me reconsider the flow more carefully:
+
+1. We check `signal?.aborted` - it's false
+2. We call `aktion(versuch)` - this returns a promise
+3. During the execution of aktion, signal gets aborted
+4. aktion completes (either success or failure)
+5. We check `signal?.aborted` again
+
+This seems correct. The check in step 5 catches the case where the signal was aborted during step 2-4.
+
+But what if the signal is aborted after we check in step 1 but before we actually call `aktion`? In synchronous code this can't happen, but since we're in an async function, there could be a microtask boundary. However, the check and the call happen in the same synchronous block (no `await` between them), so this shouldn't be an issue.
+
+Wait, actually there IS a potential issue. After the wait (which uses `await`), we loop back to the top of the for loop. At the top, we check `signal?.aborted`. Between the wait resolving and this check, could the signal have been aborted? Yes! If the wait resolved normally (timer fired), and then before the next iteration's check, the signal gets aborted via some microtask... 
+
+Hmm, but in practice, if the timer fires and resolves the promise, the continuation runs as a microtask. Any abort that happens after that but before our check would be caught by the check at the top of the loop. So we'd check `signal?.aborted` and reject. This seems fine.
+
+Actually, there's a subtle race: what if the wait completes (timer fires), and in the same tick, the signal gets aborted? The signal's abort listener would fire synchronously when `.abort()` is called. If the timer callback and the abort happen in the same macrotask... well, `setTimeout` callbacks are macrotasks, and signal abort events are dispatched synchronously. So if the signal is aborted at some point, the abort event fires immediately. If the timer callback runs first, the wait resolves. Then when we get to the next iteration, we check `signal?.aborted` and it's true, so we reject.
+
+But wait - in the wait function, if the signal is aborted before the timer fires, we reject. If the timer fires first, we resolve. Then at the top of the loop, we check `signal?.aborted`. If it was aborted after the timer resolved but before our check... we'd reject. This seems correct behavior.
+
+Let me also think about: should I check `signal?.aborted` at the top of the loop even on the first iteration? Yes - "Ist `signal` schon abgebrochen, wird `aktion` nicht aufgerufen." So even on the first attempt, if the signal is already aborted, don't call aktion.
+
+Let me write the final implementation:
+
+```ts
+export async function wiederhole<T>(
+  aktion: (versuch: number) => Promise<T>,
+  opt: {
+    versuche: number;
+    basisMs: number;
+    maxMs: number;
+    signal?: AbortSignal;
+    sollWiederholen?: (fehler: unknown, versuch: number) => boolean;
+  }
+): Promise<T> {
+  const { versuche, basisMs, maxMs, signal, sollWiederholen } = opt;
+
+  if (versuche < 1) {
+    throw new RangeError("versuche muss mindestens 1 sein");
+  }
+
+  for (let versuch = 1; versuch <= versuche; versuch++) {
+    if (signal?.aborted) {
+      throw signal.reason;
+    }
+
+    let fehler: unknown;
+    try {
+      return await aktion(versuch);
+    } catch (e) {
+      fehler = e;
+    }
+
+    // Signal wurde während aktion abgebrochen?
+    if (signal?.aborted) {
+      throw signal.reason;
+    }
+
+    // Letzter Versuch → sofort werfen
+    if (versuch === versuche) {
+      throw fehler;
+    }
+
+    // Soll nicht wiederholt werden?
+    if (sollWiederholen && !sollWiederholen(fehler, versuch)) {
+      throw fehler;
+    }
+
+    // Wartezeit berechnen
+    let wartezeit: number;
+    if (
+      fehler !== null && typeof fehler === "object" &&
+      "retryAfterMs" in fehler &&
+      typeof (fehler as any).retryAfterMs === "number"
+    ) {
+      wartezeit = (fehler as any).retryAfterMs;
+    } else {
+      wartezeit = Math.min(basisMs * 2 ** (versuch - 1), maxMs);
+    }
+
+    // Warten mit Abbruchmöglichkeit
+    await wartezeitMitSignal(wartezeit, signal);
+  }
+
+  // This should never be reached
+  throw new Error("unreachable");
+}
+
+function wartezeitMitSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+
+    let onAbort: (() => void) | undefined;
+    const timer = setTimeout(() => {
+      if (onAbort && signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort);
+    }
+  });
+}
+```
+
+Wait, I need to make sure no listeners remain. In `wartezeitMitSignal`:
+- If the timer fires: we remove the abort listener, then resolve. ✓
+- If the signal aborts: we clear the timer, then reject. The listener was fired so it's done, but let's also remove it to be safe. Actually, once the abort event fires, the listener has been called. But if `addEventListener` was used with `{ once: true }`, it would auto-remove. Without `once`, the listener stays. Let me remove it explicitly.
+
+Actually, when the abort event fires, the listener is called. But it's still registered on the signal. If the signal could fire "abort" multiple times... well, `AbortSignal` can only be aborted once, so it won't fire again. But the listener object still exists in memory until the signal is GC'd. The requirement says "bleiben keine Event-Listener am Signal". So I should remove it in both paths.
+
+Let me fix:
+
+```ts
+function wartezeitMitSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+
+    let onAbort: (() => void) | undefined;
+    
+    const cleanup = () => {
+      if (onAbort && signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort);
+    }
+  });
+}
+```
+
+Wait, in the onAbort handler, I reject but don't call cleanup. The listener was just called, but it's still registered. Let me add cleanup there too:
+
+```ts
+onAbort = () => {
+  clearTimeout(timer);
+  cleanup(); // This would try to remove itself, but that's fine
+  reject(signal.reason);
+};
+```
+
+Actually, calling `removeEventListener` inside the handler that's being called is fine - it just removes it from the list for future events. Since abort only fires once, it's not strictly necessary, but for cleanliness and to satisfy "keine Event-Listener am Signal", let's do it.
+
+Hmm, but there's a subtlety: if I call `cleanup()` inside `onAbort`, and `cleanup()` calls `signal.removeEventListener("abort", onAbort)`, that's removing the listener while it's being invoked. This is safe in DOM spec - the listener is still called but removed from the list.
+
+Actually wait, let me reconsider. The `cleanup` function references `onAbort` which is defined after `cleanup`. Let me restructure:
+
+```ts
+function wartezeitMitSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+    };
+
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+
+    if (signal) {
+      onAbort = () => {
+        cleanup();
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort);
+    }
+  });
+}
+```
+
+This is cleaner. `cleanup()` clears the timer and removes the listener. Called from both paths.
+
+But wait - there's still the initial check `if (signal?.aborted)` at the start. In this case, no timer was created and no listener was added, so no cleanup needed. Good.
+
+Also, what if signal is provided but not aborted at the time of the check, but is aborted synchronously between the check and the `addEventListener` call? Since this is all synchronous code, this can't happen in single-threaded JS. The event loop won't process other events between these lines.
+
+One more thing: the outer function. If the signal is aborted between the check at the top of the loop and the call to `aktion(versuch)`, that's fine - we call aktion and if it fails, we check the signal again. If it succeeds, we return the result (per requirement 7).
+
+But wait - what if the signal is aborted after the wait resolves but before the next iteration's check? The wait resolves (timer fired, no abort), then we loop back, check `signal?.aborted` - it's now true. We reject with signal.reason. This is correct per requirement 5 ("Ist signal schon abgebrochen, wird aktion nicht aufgerufen").
+
+I think the implementation is correct. Let me also handle the edge case where `retryAfterMs` could be 0 or negative. The spec says "gilt genau diese Zeit", so I'll use it as-is. `setTimeout` with 0 or negative values is treated as 0, which is fine.
+
+Let me also make sure the `for` loop can't fall through. If `versuche` is at least 1 (guaranteed by the RangeError check), the loop runs at least once. On the last iteration, either we return (success), throw (error on last attempt), or... wait, can we reach the wait after the last attempt? No, because `versuch === versuche` check throws before we get to the wait. So the loop either returns or throws within the loop body. The code after the loop is unreachable.
+
+Actually, I realize there might be an issue. What if `versuche` is not an integer? Like 2.5? Then `versuch <= versuche` would run for versuch=1 and versuch=2. That seems reasonable. The spec says "höchstens so viele Versuche insgesamt" so floor behavior is fine.
+
+Let me finalize the code.

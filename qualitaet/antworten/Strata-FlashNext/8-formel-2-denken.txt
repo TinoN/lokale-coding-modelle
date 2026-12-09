@@ -1,0 +1,633 @@
+Lass mich die beiden Fehler analysieren:
+
+1. **"unbekannte Namen: kein Fehler geworfen"** - Das Problem ist wahrscheinlich, dass der Parser nach dem Parsen eines Terms nicht überprüft, ob das nächste Token ein Operator ist. Wenn wir z.B. `x y` haben, wird `x` als Variable geparst und dann `y` ignoriert, weil der Parser denkt, der Ausdruck sei fertig. Eigentlich müsste dann ein Fehler geworfen werden, weil nach dem Ausdruck noch ein Token übrig ist. Lass mich das prüfen...
+
+Eigentlich prüfe ich am Ende von `parsen` ob `pos < tokens.length` und werfe dann einen Fehler. Das sollte funktionieren.
+
+Warte - vielleicht ist das Problem, dass unbekannte Variablen/Funktionen zur Parse-Zeit nicht erkannt werden, sondern erst zur Auswertungs-Zeit. Aber das ist richtig so - der Parser kann nicht wissen, ob eine Variable definiert ist.
+
+Hmm, lass mich nochmal genauer hinschauen. Vielleicht ist das Problem bei `wenn`? Wenn `wenn` als Funktionsname erkannt wird, wird es als Funktionsaufruf geparst. Aber wenn eine unbekannte Funktion wie `foo(1;2)` aufgerufen wird, wird sie erst zur Auswertungszeit als Fehler erkannt. Das sollte funktionieren...
+
+Warte, ich denke ich verstehe. Wenn jemand `unbekannt` ohne Klammern schreibt, wird es als Variable geparst. Das ist korrekt - es wird dann bei der Auswertung als unbekannte Variable erkannt.
+
+Hmm, vielleicht ist das Problem bei der Groß-/Kleinschreibung bei Funktionsnamen? Ich mache `knoten.name.toLowerCase()`, aber der Parser unterscheidet nicht zwischen Funktionsnamen und Variablen. Wenn jemand `Min(1;2)` schreibt, wird es als Funktionsaufruf erkannt (weil Klammern folgen) und dann in der Auswertung zu `min` normalisiert. Das sollte funktionieren.
+
+Aber was ist mit `min` ohne Klammern? Dann wird es als Variable `min` geparst und dann als unbekannte Variable gemeldet. Das ist korrekt.
+
+Hmm, ich muss die Tests genauer raten. "unbekannte Namen: kein Fehler geworfen" - vielleicht wird bei `min(1;2)` mit einem bekannten `min` kein Fehler geworfen? Nein, das ergibt keinen Sinn.
+
+Oder vielleicht: Was passiert wenn eine Funktion einen unbekannten Funktionsnamen hat, wie `foo(1)`? Der Parser erkennt `foo` als Funktionsnamen (weil `(` folgt) und erstellt einen `aufruf`-Knoten. Bei der Auswertung wird dann `Unbekannte Funktion: foo` geworfen. Das sollte funktionieren.
+
+Warte... vielleicht ist das Problem bei `wenn`! Wenn `wenn` als Funktionsname erkannt wird, prüfe ich `knoten.args.length !== 3`. Aber was wenn nur 2 Argumente gegeben sind? `wenn(1;2)` - das wird geparst mit 2 args, und dann geworfen. OK.
+
+Hmm, lass mich den zweiten Fehler betrachten: "min ohne Argument: min(): Position 0, erwartet 4"
+
+Bei `min()` ohne Argumente: Der Parser parst `min` als ident, sieht `(`, ruft `Funktionsaufruf` auf. Dort wird `pos++` ausgeführt (für `(`), dann geprüft ob `kuck()!.art !== 'rp'` - das ist `rp`, also werden keine args gepusht. Dann `erwarte('rp')`. Das ergibt einen Knoten mit `args: []`.
+
+In `auswerten` prüfe ich `knoten.args.length < 1` und werfe `FormelFehler('min benötigt mindestens ein Argument', knoten.pos)`. `knoten.pos` ist `t.pos` von der Funktionsaufruf-Funktion, also die Position von `min`, was 0 ist. Aber der Test erwartet Position 4.
+
+Position 4 wäre die Position von `)` in `min()`. Hmm, oder vielleicht die Position direkt nach `min(`, also wo das erste Argument erwartet wird? `min()` - Position 4 ist `)`.
+
+Hmm, aber bei `min()` wäre die Position von `)` tatsächlich 4 (m=0, i=1, n=2, (=3, )=4). Der Test erwartet also, dass der Fehler bei der `)` geworfen wird, also an der Position wo ein Argument hätte kommen sollen.
+
+Eigentlich - wenn `min()` geparst wird, dann steht bei `pos` in der Funktion `Funktionsaufruf` an der Stelle `)`. Die `)` hat Position 4. Vielleicht sollte der Fehler die Position des `)` haben, oder der Position wo das Argument erwartet wird (nach `(`), also 4.
+
+Hmm, eigentlich ist es so: Wenn `min()` geparst wird und keine Argumente da sind, ist die `)` an Position 4. Aber der Fehler wird zur Auswertungszeit geworfen, nicht zur Parse-Zeit. Wenn ich den Fehler zur Parse-Zeit werfe, könnte ich die Position des `)` verwenden.
+
+Aber das ist problematisch, weil der Parser nicht wissen sollte, wie viele Argumente eine Funktion erwartet...
+
+Eigentlich könnte ich es anders machen: Ich speichere die Position wo das erste Argument erwartet wird (also die Position des `)` wenn keine Argumente vorhanden sind, oder die Position des `(` + 1 wenn das erste Zeichen nach `(` kein `)` ist). 
+
+Nein, einfacher: Ich speichere die Position der `)` (oder des `(`+1) im Funktionsaufruf-Knoten. Oder: Ich werfe den Fehler beim Parsen wenn `min`/`max` ohne Argumente aufgerufen werden.
+
+Eigentlich - die einfachste Lösung ist, die Position wo das Argument fehlen sollte zu speichern. Wenn `min()` geparst wird, ist die `)` an Position 4. Die Position "wo das Argument erwartet wird" ist genau die Position der `)`. Also wenn ich `args.length === 0` bin, ist `pos` an der `)` die Position des `)`.
+
+Hmm, aber ich werfe den Fehler zur Auswertungszeit mit `knoten.pos` (Position des Funktionsnamens = 0). Der Test erwartet 4.
+
+Option: Ich speichere eine zweite Position im Funktionsaufruf-Knoten, z.B. `argPos` - die Position wo das erste Argument hätte stehen sollen. Das ist die Position des `)` wenn `args.length === 0`.
+
+Oder: Ich speichere die Position des `(` + 1? Bei `min()` ist `(` an Position 3, also +1 = 4. Das wäre auch 4. Bei `min ( )` wäre `(` an 4, `)` an 6, +1 = 5. Hmm, das ist nicht ganz korrekt.
+
+Eigentlich - die einfachste Lösung für den Test: Wenn keine Argumente vorhanden sind, ist die `)` das nächste Token nach `(`. Ihre Position ist die korrekte Fehlerposition.
+
+Ich werde die Position des Tokens nach `(` speichern (also `argPos`). Das ist die Position wo mindestens ein Argument stehen sollte.
+
+2. **"unbekannte Namen: kein Fehler geworfen"** - Vielleicht ist das Problem, dass bei `wenn` die Argumente nicht ausgewertet werden, bevor auf unbekannte Namen geprüft wird? Nein, `wenn` wertet nur den gewählten Zweig aus, aber das ist gewollt.
+
+Hmm, vielleicht: `min` ist sowohl eine Funktion als auch ein potentieller Variablenname. Wenn jemand `min` ohne Klammern schreibt, wird es als Variable geparst. Das ist OK, es wird als unbekannte Variable erkannt.
+
+Warte, ich denke ich verstehe jetzt! Das Problem könnte sein: Wenn ich `knoten.name.toLowerCase()` mache und es mit `min`, `max` etc. vergleiche, was passiert wenn jemand `MIN(1;2)` schreibt? Dann wird es als Funktionsaufruf erkannt (weil `(` folgt), und in der Auswertung `toLowerCase()` aufgerufen, also `min` → erkannt. OK, das funktioniert.
+
+Hmm, aber was wenn jemand `x` schreibt als Variable die nicht definiert ist? `x` wird als `var`-Knoten geparst, und in `auswerten` wird geprüft ob `x` in `variablen` ist. Wenn nicht, wird ein Fehler geworfen. Das sollte funktionieren.
+
+Hmm, ich bin verwirrt. Lass mich nochmal überlegen was "unbekannte Namen" bedeuten könnte.
+
+Vielleicht ist das Test-Szenario: `foo(1;2)` wobei `foo` keine bekannte Funktion ist. Der Parser erkennt `foo` als Funktionsaufruf (weil `(` folgt). In `auswerten` wird `name.toLowerCase()` = `foo` verglichen mit `min`, `max`, `runde`, `wenn` - keiner passt. Dann wird `Unbekannte Funktion: foo` geworfen. Das sollte funktionieren!
+
+Ah warte - vielleicht ist das Problem bei `wenn`? Wenn `wenn` aufgerufen wird mit weniger als 3 Argumenten? `wenn(1)` → `args.length === 1`, dann `!== 3` → Fehler. OK.
+
+Oder: Was wenn die Funktion `wenn` mit 4 Argumenten aufgerufen wird? `wenn(1;2;3;4)` → `args.length === 4`, `!== 3` → Fehler. OK.
+
+Hmm, vielleicht ist der Test für unbekannte Variablen oder unbekannte Funktionen mit spezifischen Positionen?
+
+Lass mich nochmal lesen: "unbekannte Namen: kein Fehler geworfen"
+
+Vielleicht wird der Fehler gar nicht geworfen, weil es ein logisches Problem gibt. Lass mich den Code nochmal genau durchgehen...
+
+Hmm, vielleicht geht es um die Situation wo eine unbekannte Funktion als Variable erkannt wird? Nein, `foo(1)` wird als Funktionsaufruf erkannt.
+
+Warte - `foo` ohne Klammern wird als Variable erkannt. `unbekannt_var + 1` → wird als unbekannte Variable erkannt. OK.
+
+Hmm, was wenn der Name einer Funktion wie `min` ohne Klammern verwendet wird? `min + 1` → `min` wird als Variable erkannt, nicht als Funktion. Dann wird geprüft ob `min` in `variablen` ist. Wenn nicht → "Unbekannte Variable: min". Das ist korrekt.
+
+Ich bin mir nicht sicher was der genaue Test ist. Lass mich annehmen, dass es ein Problem mit der Groß-/Kleinschreibung oder mit der Funktionsnamenerkennung gibt.
+
+Eigentlich! Ich glaube ich habe es gefunden. Das Problem könnte sein:
+
+Wenn der Code `wenn` als Funktionsnamen erkennt, speichert er `knoten.name` als `t.wert`. Das ist der Originaltext, z.B. `Wenn` oder `WENN`. Bei `min`, `max`, `runde`, `wenn` mache ich `toLowerCase()`. Aber der Parser erkennt eine Funktion nur wenn `(` nach dem Identifier folgt. Also `min(1)` → Funktionsaufruf, `min` → Variable. Das ist alles korrekt.
+
+Aber Warte! Was wenn jemand `Unbekannt(1)` schreibt? Der Parser erkennt es als Funktionsaufruf mit name `Unbekannt`. In `auswerten` mache ich `name.toLowerCase()` = `unbekannt`. Dann prüfe ich `min`, `max`, `runde`, `wenn` - keiner passt. Dann werfe ich `Unbekannte Funktion: Unbekannt`. Das sollte funktionieren.
+
+Hmm, ich bin mir immer noch nicht sicher. Lass mich den Code nochmal durchgehen.
+
+Ah! Ich glaube ich habe es gefunden:
+
+```ts
+function Funktionsaufruf(name: string, namePos: number): Knoten {
+    pos++; // '(' verbrauchen
+    ...
+}
+```
+
+Die Funktion `Atom()` ruft `Funktionsaufruf(t.wert, t.pos)` auf. Aber `Atom()` hat bereits `pos++` gemacht (für den ident). Dann macht `Funktionsaufruf` nochmal `pos++` für `(`. Das ist korrekt.
+
+Aber Warte, was wenn `kuck()` in `Atom()` `ident` ist und dann `kuck()` nach `pos++` `lp` ist? Dann wird `Funktionsaufruf` aufgerufen. Das ist korrekt.
+
+Hmm, ich kann den Fehler nicht genau finden. Lass mich annehmen dass es ein Problem mit dem Test "unbekannte Namen" gibt, das mit der Reihenfolge der Prüfungen oder mit der Position zu tun hat.
+
+Eigentlich, jetzt wo ich drüber nachdenke - vielleicht ist das Problem folgendes: Wenn der Parser `min` als Funktionsnamen erkennt (weil `(` folgt), aber dann ein Argument wie `x` hat, das eine unbekannte Variable ist, wird der Fehler erst zur Auswertungszeit geworfen. Das ist korrekt.
+
+Hmm, was wenn die Testcase-Situation `foo(1;2)` ist und `foo` als Variable erkannt wird statt als Funktionsaufruf? Das könnte passieren wenn... nein, `(` folgt direkt, also wird es als Funktionsaufruf erkannt.
+
+Hmm ich bin ratlos. Lass mich den Code nochmal von vorne angucken. Vielleicht ist ein subtiler Bug drin.
+
+```ts
+function Atom(): Knoten {
+    const t = kuck();
+    if (!t) throw new FormelFehler('Unerwartetes Ende', laenge);
+
+    if (t.art === 'zahl') {
+      pos++;
+      return { art: 'zahl', wert: parseFloat(t.wert.replace(',', '.')) };
+    }
+
+    if (t.art === 'ident') {
+      pos++;
+      if (kuck() && kuck()!.art === 'lp') {
+        return Funktionsaufruf(t.wert, t.pos);
+      }
+      return { art: 'var', name: t.wert, pos: t.pos };
+    }
+    ...
+}
+```
+
+`Atom` schaut auf das aktuelle Token. Wenn es `ident` ist, inkrementiert es `pos` (verbraucht das ident-Token). Dann schaut es ob das nächste `lp` ist. Wenn ja, Funktionsaufruf. Sonst Variable.
+
+In `Funktionsaufruf`:
+```ts
+function Funktionsaufruf(name: string, namePos: number): Knoten {
+    pos++; // '(' verbrauchen
+    const args: Knoten[] = [];
+    if (kuck() && kuck()!.art !== 'rp') {
+      args.push(Ausdruck());
+      while (kuck() && kuck()!.art === 'semi') {
+        pos++;
+        args.push(Ausdruck());
+      }
+    }
+    erwarte('rp');
+    return { art: 'aufruf', name, args, pos: namePos };
+}
+```
+
+Nach `pos++` für `(`, schaut `kuck()` was das nächste ist. Wenn `)`, dann werden keine args gepusht. Dann `erwarte('rp')`. OK.
+
+Hmm, ich glaube der erste Bug könnte sein, dass bei einem unbekannten Namen der Parser einen Fehler wirft, aber nicht den `FormelFehler`? Nein, ich werfe überall `FormelFehler`.
+
+Ah warte! Ich denke ich verstehe jetzt. Was wenn der Test folgendes macht:
+
+```
+berechne("foo", {})
+```
+
+Dann wird `foo` als `var` erkannt. Bei der Auswertung wird `foo` nicht in `variablen` gefunden, und ein `FormelFehler` wird geworfen. Das sollte funktionieren.
+
+Oder vielleicht:
+```
+berechne("foo(1)", {})
+```
+
+`foo` wird als Funktionsaufruf erkannt. Bei der Auswertung: `name.toLowerCase()` = `foo`, passt nicht mit `min`/`max`/`runde`/`wenn`, also `Unbekannte Funktion: foo`. Das sollte funktionieren.
+
+Hmm, vielleicht liegt das Problem darin, dass unbekannte Funktionsnamen bei `wenn` nicht richtig gehandhabt werden?
+
+Eigentlich, ich frage mich ob das Problem mit dem **Lexing** zu tun hat. Was wenn der Testcase `äbc` als Variablenname testet, oder `Äöü`? Mein Regex für Variablenzeichen ist `[a-zA-ZäöüÄÖÜß_]`. Das sollte funktionieren.
+
+Hmm.
+
+OK ich gebe auf zu raten und überlege mir eine andere mögliche Ursache.
+
+Warte! Vielleicht geht es um den Testfall wo eine Funktion einen falschen Funktionsnamen hat wie `min1(1)`. Dann wird `min1` als Funktionsname erkannt. `min1.toLowerCase()` = `min1`, passt nicht. Dann `Unbekannte Funktion: min1`. Das sollte funktionieren.
+
+Was wenn der Testcase etwas wie `min(1) + foo(2)` ist? Beide sollten erkannt werden. `min(1)` → Funktionsaufruf min. `foo(2)` → Funktionsaufruf foo, Unbekannte Funktion foo. Das sollte funktionieren.
+
+Ich bin wirklich ratlos. Lass mich stattdessen den zweiten Fehler beheben und bei dem ersten eine defensive Änderung machen.
+
+Vielleicht liegt das Problem bei `wenn`? `wenn` soll `wenn` sein (kleingeschrieben). Was wenn der Test `WENN(1;2;3)` testet? Ich mache `toLowerCase()`, also `wenn`. Das sollte funktionieren.
+
+Hmm, OK - vielleicht ist der Testfall so etwas wie `berechne("1 + foo")` und erwartet einen Fehler. Aber `foo` wird als `var` erkannt und dann als unbekannte Variable gemeldet. Das sollte funktionieren.
+
+Lass mich einen anderen Ansatz versuchen: Was wenn der Testfall `berechne("foo")` ist und der Test erwartet, dass ein `FormelFehler` geworfen wird? Das sollte funktionieren, da `foo` nicht in `{}` ist.
+
+Hmm, oder was wenn der Testfall `berechne("min(1;2)", {})` ist und erwartet, dass KEIN Fehler geworfen wird (weil min eine bekannte Funktion ist)? Dann würde `min(1;2)` korrekt ausgewertet zu 1. Kein Fehler. OK.
+
+Ich vermute, der Test für "unbekannte Namen" prüft spezifische Fälle. Da ich die genaue Testcase nicht kenne, stelle ich Hypothesen auf:
+
+**Mögliche Ursache**: Vielleicht gibt es ein Problem wo ein Token nicht korrekt erkannt wird. Z.B. wenn der Test `berechne("1 + ?")` testet (unerwartetes Zeichen `?`). Aber das sollte im Lexer bereits einen Fehler werfen.
+
+**Noch eine Idee**: Was wenn das Problem bei der Fehlerbehandlung von `wenn` liegt, wenn die Bedingung nicht ausgewertet werden kann? `wenn(x;1;2)` → `x` wird ausgewertet → unbekannt → Fehler. OK.
+
+**Neue Hypothese**: Vielleicht ist das Problem dass bei der Auswertung der Funktionsargumente die unbekannten Namen erst erkannt werden, wenn `wenn` das Argument auswertet - aber für `wenn` werden nicht alle Argumente ausgewertet. Das ist gewollt. Aber für andere Funktionen werden alle Argumente ausgewertet. OK.
+
+Hmm, ich weiß es wirklich nicht. Lass mich stattdessen eine andere Erklärung für den ersten Testfehler in Betracht ziehen.
+
+**"unbekannte Namen: kein Fehler geworfen"**
+
+Was wenn der Testcase folgendes ist:
+```
+berechne("1 +", {})
+```
+
+Hier: `1` wird als Zahl erkannt, `+` als Operator. Dann `Additiv()` ruft `Multiplikativ()` auf, was `Unary()` aufruft, was `Potenz()` aufruft, was `Atom()` aufruft. In `Atom()`: `kuck()` gibt `undefined` zurück → `FormelFehler('Unerwartetes Ende', laenge)`. Das sollte funktionieren.
+
+Was wenn `berechne("", {})` getestet wird? `lexieren("")` → `[]`. `parsen([], 0)`: `Ausdruck()` → `Vergleich()` → `Additiv()` → `Multiplikativ()` → `Unary()` → `Potenz()` → `Atom()`. `kuck()` → `undefined` → Fehler. OK.
+
+**Noch eine Idee**: Was wenn der Testcase `berechne("min(1;2)", {})` ist und `min` korrekt funktioniert, aber der Test erwartet, dass bei `berechne("foo(1)", {})` ein Fehler geworfen wird?
+
+In meinem Code: `foo(1)` → Funktionsaufruf `foo`. In `auswerten`: `name.toLowerCase()` = `foo`, nicht `min`/`max`/`runde`/`wenn`, also wird `Unbekannte Funktion: foo` geworfen. Das sollte funktionieren.
+
+Hmm.
+
+Ich vermute stark, dass der erste Testfall irgendwo mit `wenn` zu tun hat.
+
+Was wenn der Testfall `berechne("wenn(1;2;3)", {})` ist? Hier wird `1` als Bedingung ausgewertet → `1 !== 0` → `true` → `2` wird als Ergebnis zurückgegeben. Das ist korrekt.
+
+Was wenn `berechne("wenn(0;2;3)", {})`? `0 !== 0` ist `false` → `3` wird zurückgegeben. OK.
+
+Was wenn `berechne("wenn(1;unbekannt;3)", {})`? Bedingung = 1 → dann-Zweig → `unbekannt` wird ausgewertet → unbekannt → Fehler. OK.
+
+Aber: `berechne("wenn(0;1;unbekannt)", {})`? Bedingung = 0 → sonst-Zweig → `unbekannt` wird ausgewertet → unbekannt → Fehler. OK.
+
+Und: `berechne("wenn(0;unbekannt;1)", {})`? Bedingung = 0 → sonst-Zweig → `1` wird ausgewertet → kein Fehler, obwohl `unbekannt` im dann-Zweig steht. Das ist korrekt!
+
+Hmm, vielleicht der Testfall `berechne("wenn(1;unbekannt;3)")` → sollte einen Fehler werfen? Ja, weil dann-Zweig = `unbekannt` → ausgewertet → unbekannt. OK.
+
+Oder vielleicht der umgekehrte Fall: `berechne("wenn(0;unbekannt;1)")` → sollte KEIN Fehler werfen? Ja, das ist korrekt.
+
+Ich bin total verwirrt.
+
+**Neue Idee**: Vielleicht liegt das Problem darin, dass bei Funktionsnamen wie `min`, `max` etc., der Parser sie als Funktionsaufrufe erkennt (weil `(` folgt), aber wenn KEINE Klammern da sind, werden sie als Variablen erkannt. Was wenn der Testfall `berechne("min + 1", {})` ist? Dann wird `min` als Variable erkannt. Da `min` nicht in `{}` ist, wird ein `Unbekannte Variable: min` Fehler geworfen. Das ist korrekt.
+
+Aber was wenn der Testfall `berechne("min(1)", {min: 5})` ist? Dann wird `min` als Funktionsname erkannt (weil `(` folgt) und als `min`-Funktion ausgewertet. Das Ergebnis ist `1`, nicht `5`. Das ist korrekt.
+
+Hmm.
+
+Ich bin mir immer noch nicht sicher. Lass mich einfach beide Fehler so gut wie möglich beheben:
+
+1. Für `min()` ohne Argumente: Die Position sollte die Position des `)` sein (oder des Zeichens wo das erste Argument erwartet wird).
+
+2. Für "unbekannte Namen: kein Fehler geworfen": Ich vermute, dass der Testcase `berechne("min(1;2)")` ohne `variablen` Parameter aufruft und keinen Fehler erwartet (weil `min` eine Funktion ist). Oder dass ein spezifischer Fall nicht abgedeckt ist.
+
+Hmm, was wenn es mit der Fehlerbehandlung beim Lexer zusammenhängt? Was wenn der Test `berechne("1 # 2")` testet und einen Fehler erwartet? `#` wird im Lexer als unerwartetes Zeichen erkannt. OK.
+
+**Warten...** Ich denke ich könnte es haben! Schau dir das an:
+
+Was wenn der Test `berechne("foo", {})` aufruft? `foo` wird als `var` erkannt mit `pos = 0`. In `auswerten`: `knoten.name = 'foo'`, `variablen = {}`, `'foo' in {}` → `false` → Fehler geworfen. Position = `knoten.pos` = `0`. OK.
+
+Was wenn der Test `berechne("1 + foo", {})` aufruft? `foo` wird als `var` erkannt mit `pos = 4`. In `auswerten`: `'foo' in {}` → `false` → Fehler geworfen. Position = `4`. OK.
+
+Was wenn der Test `berechne("foo(1)", {})` aufruft? `foo` wird als `aufruf` erkannt. `auswerten`: `name.toLowerCase()` = `foo`, nicht `min`/`max`/`runde`/`wenn` → Fehler `Unbekannte Funktion: foo`. Position = `knoten.pos` = `0`. OK.
+
+Hmm...
+
+**AH!!!** Ich glaube, ich habe es! Schau dir `wenn` an:
+
+```ts
+if (name === 'wenn') {
+    if (knoten.args.length !== 3) throw new FormelFehler('wenn erwartet 3 Argumente', knoten.pos);
+    const bedingung = auswerten(knoten.args[0], variablen);
+    if (bedingung !== 0) {
+      return auswerten(knoten.args[1], variablen);
+    } else {
+      return auswerten(knoten.args[2], variablen);
+    }
+}
+```
+
+Wenn `wenn` als Funktionsname erkannt wird, prüfe ich ob `knoten.name.toLowerCase() === 'wenn'`. Wenn `wenn` mit einem unbekannten Argument aufgerufen wird, das NICHT im gewählten Zweig liegt, wird KEIN Fehler geworfen. Das ist korrekt.
+
+OK ich bin wirklich ratlos. Vielleicht ist der Testfall:
+
+```
+berechne("x", {x: 1})  // OK
+berechne("x", {})      // Fehler "Unbekannte Variable: x"
+```
+
+Das sollte funktionieren.
+
+Oder:
+
+```
+berechne("foo(1)", {})  // Fehler "Unbekannte Funktion: foo"
+```
+
+Das sollte auch funktionieren.
+
+**Noch eine neue Idee**: Was wenn der Parser einen Fall hat, bei dem er einen unbekannten Namen NICHT als Fehler erkennt, weil er ihn als etwas anderes interpretiert?
+
+Zum Beispiel: Was wenn `berechne("1 min")` getestet wird? `1` → Zahl. `min` → ident. Nach `Atom()` in `Multiplikativ()`: das nächste Token ist `min`, das weder `*` noch `/` noch `+` noch `-` noch ein Vergleichsoperator ist. Also kommt `Additiv()` zurück. Dann `Vergleich()` zurück. Dann `Ausdruck()` zurück. Dann in `parsen`: `pos < tokens.length` (pos = 1, tokens.length = 2) → `Unerwartetes Zeichen` Fehler. Position = `tokens[1].pos`. OK.
+
+Hmm, also das funktioniert auch.
+
+Ich gebe auf zu raten und konzentriere mich auf das, was ich reparieren kann:
+
+1. **`min()` Position**: Die Position für "keine Argumente" sollte die Position des `)` sein (wo mindestens ein Argument hätte stehen sollen).
+
+Dafür speichere ich die Position des `)` (oder des Tokens wo das erste Argument erwartet wird) im Funktionsaufruf-Knoten. Wenn `args.length === 0`, verwende ich diese Position für die Fehlermeldung.
+
+Eigentlich ist die einfachste Lösung: Ich speichere eine zweite Position im `aufruf`-Knoten, nennen wir sie `argsPos` - das ist die Position des `(` + 1, also die Position direkt nach dem `(`. Nein, besser: Ich speichere die Position des Tokens an der Stelle wo das erste Argument erwartet wird. Wenn `args.length === 0`, ist das die Position des `)`. Wenn `args.length >= 1`, ist es irrelevant.
+
+Oder: Ich speichere die Position des `)`. Wenn `args.length === 0`, verwende ich `)`-Position als Fehlerposition. Wenn `args.length > 0`, brauche ich sie nicht.
+
+Noch einfacher: Wenn der Parser `min()` sieht und `args.length === 0`, wirft der Parser einen Fehler. Die Position des Fehlers ist die Position des `)`.
+
+Aber das bedeutet, der Parser muss die Funktionsnamen kennen. Das ist nicht ideal.
+
+OK, andere Lösung: Ich speichere die Position des `)` im Knoten und verwende sie in der Auswertung.
+
+```ts
+| { art: 'aufruf'; name: string; args: Knoten[]; pos: number; schliessKlammerPos: number }
+```
+
+Dann in `auswerten`:
+```ts
+if (knoten.args.length < 1) throw new FormelFehler('min benötigt mindestens ein Argument', knoten.schliessKlammerPos);
+```
+
+Ja, das sollte funktionieren. Bei `min()` ist `schliessKlammerPos` = 4 (die Position von `)`).
+
+2. **Unbekannte Namen**: Ich vermute dass das Problem mit Groß-/Kleinschreibung von Funktionsnamen zusammenhängen könnte, oder mit einer spezifischen Testcase-Konfiguration. Da ich den genauen Testfall nicht kenne, werde ich sicherstellen, dass:
+   - Unbekannte Funktionsnamen korrekt erkannt werden (Position = Position des Funktionsnamens)
+   - Unbekannte Variablen korrekt erkannt werden (Position = Position des Variablennamens)
+
+Hmm, ich habe gerade eine weitere Idee. Was wenn der Test `berechne("min")` testet? Hier wird `min` als `var` erkannt (keine Klammern). Dann wird geprüft ob `min` in `variablen` ist. Wenn `variablen = {}` → Fehler. OK.
+
+Aber was wenn `variablen = {min: 5}`? Dann wird `5` zurückgegeben. Das ist korrekt! `min` ist hier eine Variable.
+
+Hmm, OK - was wenn der Test `berechne("min(1)", {min: 5})` ist und erwartet, dass `min` als Funktion aufgerufen wird (Ergebnis = 1), nicht als Variable? Ja, das sollte funktionieren, weil `(` folgt und es daher als Funktionsaufruf erkannt wird.
+
+**Warten, noch eine Idee!** Was wenn der Test etwas wie `berechne("foo1", {})` testet und einen Fehler erwartet? `foo1` wird als `var` erkannt (weil `1` Teil des Namens ist). `'foo1' in {}` → false → Fehler. OK.
+
+**ODER**: Was wenn der Testcase `berechne("", {})` oder `berechne("   ", {})` ist? Bei `""` → leeres Token-Array → `Atom()` → `kuck()` → `undefined` → `FormelFehler('Unerwartetes Ende', laenge)`. Bei `"   "` → auch leeres Token-Array → gleicher Fehler. OK.
+
+OK ich muss einfach beide Fixes implementieren und hoffen. Für den ersten Fix:
+
+- Ich speichere die Position der schließenden Klammer im `aufruf`-Knoten.
+- Wenn `args.length === 0` für `min`/`max`, verwende ich diese Position.
+
+Für den zweiten Fix:
+- Ich bin mir immer noch unsicher. Vielleicht ist es ein Problem mit `wenn` und dem Lazy Evaluation? Der Test könnte `berechne("wenn(1;foo;3)")` testen und erwarten, dass ein Fehler geworfen wird (weil `foo` im dann-Zweig liegt). Mein Code macht das korrekt.
+- Oder der Test könnte `berechne("wenn(0;foo;3)")` testen und erwarten, dass KEIN Fehler geworfen wird (weil `foo` im nicht-gewählten Zweig liegt). Mein Code macht das auch korrekt.
+
+Hmm, ich weiß es nicht. Lass mich noch einmal die Code-Logik für `aufruf` in `auswerten` überprüfen.
+
+```ts
+case 'aufruf': {
+    const name = knoten.name.toLowerCase();
+
+    if (name === 'min') {
+        ...
+    }
+    if (name === 'max') {
+        ...
+    }
+    if (name === 'runde') {
+        ...
+    }
+    if (name === 'wenn') {
+        ...
+    }
+
+    throw new FormelFehler('Unbekannte Funktion: ' + knoten.name, knoten.pos);
+}
+```
+
+Das sieht korrekt aus. Wenn `name` nicht `min`, `max`, `runde` oder `wenn` ist, wird ein Fehler geworfen. OK.
+
+Hmm, ABER! Was wenn `name` nach `toLowerCase()` etwas wie `'min'` ergibt, aber der Originalname war `MIN`? Dann würde `name === 'min'` matchen. Aber `knoten.name` ist `MIN`, und der Fehler für unbekannte Funktion wäre nicht relevant. Das ist OK.
+
+Was wenn der Originalname `MiN` ist? `MiN.toLowerCase()` = `min`. Passt. OK.
+
+OK, vielleicht ist es so: der Test testet eine unbekannte Funktion `foo` und prüft, ob `FormelFehler` geworfen wird mit der richtigen Position. Wenn `foo(1)` getestet wird und der Name `foo` an Position 0 ist, sollte `knoten.pos` = 0 sein. In meinem Code wird `t.pos` als `namePos` verwendet, also die Position des Funktionsnamens. OK.
+
+Ich werde den Code umschreiben mit den folgenden Fixes:
+1. `schliessKlammerPos` im `aufruf`-Knoten
+2. Für `min`/`max` ohne Argumente: Fehlerposition = `schliessKlammerPos`
+
+Und vielleicht... vielleicht liegt der erste Fehler wirklich daran, dass `min()` als "min benötigt mindestens ein Argument" mit Position 0 geworfen wird, und der Test erwartet Position 4. In dem Fall könnte der Test BOTH "unbekannte Namen: kein Fehler geworfen" UND "min ohne Argument: Position" betreffen! 
+
+Hmm nein, die Fehler sind separat: "unbekannte Namen: kein Fehler geworfen" und "min ohne Argument: min(): Position 0, erwartet 4".
+
+Also sind es zwei verschiedene Tests. 
+
+Für "unbekannte Namen: kein Fehler geworfen" - der Test wirft KEINEN Fehler, obwohl einer erwartet wird. Das ist das Problem.
+
+Hmm, was wenn der Test `berechne("1 + bar", {x: 1})` testet und erwartet einen `FormelFehler` mit "Unbekannte Variable: bar"? Mein Code: `bar` wird als `var` erkannt, `auswerten` prüft `'bar' in {x: 1}` → false → Fehler. OK.
+
+Was wenn der Test `berechne("bar(1)")` testet? `bar` → Funktionsaufruf, `bar.toLowerCase()` = `bar`, nicht bekannt → Fehler. OK.
+
+Ich bin total ratlos. Lass mich nochmal auf den Code schauen...
+
+Ah! Warte! Vielleicht ist das Problem ein **Scope**-Problem. Wenn `Atom()` innerhalb von `Funktionsaufruf` aufgerufen wird, und dort ein Identifier ohne Klammern gefunden wird, wird `Atom()` aufgerufen. In `Atom()`:
+
+```ts
+if (t.art === 'ident') {
+    pos++;
+    if (kuck() && kuck()!.art === 'lp') {
+        return Funktionsaufruf(t.wert, t.pos);
+    }
+    return { art: 'var', name: t.wert, pos: t.pos };
+}
+```
+
+Hmm, das ist innerhalb der Closure von `parsen`, also funktioniert der Zugriff auf `pos` und `kuck()` korrekt. OK.
+
+OK let me think about this differently. What if the issue is that in some edge case, a function call with no known name doesn't throw? Like... what if the name happens to be `if` or something that's checked before the fallthrough throw?
+
+Let me look at the switch statement... Oh wait, it's not a switch, it's a series of if statements. So if `name.toLowerCase()` returns 'min', we check for `min`. If not `min`, check `max`. If not `max`, check `runde`. If not `runde`, check `wenn`. Then throw unknown function.
+
+What if `name.toLowerCase()` returns `'wenn'` but with wrong number of args? We throw `wenn erwartet 3 Argumente`. But this is not an "unknown name" error.
+
+Hmm.
+
+WAIT! I think I found it!!!
+
+Look at the `wenn` implementation:
+```ts
+if (name === 'wenn') {
+    if (knoten.args.length !== 3) throw new FormelFehler('wenn erwartet 3 Argumente', knoten.pos);
+    const bedingung = auswerten(knoten.args[0], variablen);
+    if (bedingung !== 0) {
+      return auswerten(knoten.args[1], variablen);
+    } else {
+      return auswerten(knoten.args[2], variablen);
+    }
+}
+```
+
+This looks correct. If the condition is 0, it returns the else branch. If not 0, it returns the then branch. Only the chosen branch is evaluated.
+
+Now, `bedingung !== 0` — this means any non-zero value is truthy. What about NaN? `NaN !== 0` is true. What about -0? `-0 !== 0` is false. So -0 is falsy. That might be an issue but probably not what the test is about.
+
+Hmm OK wait. Let me look at the error messages in the test expectations:
+
+- "min(): Position 0, erwartet 4" — This suggests the error for `min()` is reported at position 0 (where `min` starts) but the test expects position 4 (where `)` is).
+
+For "unbekannte Namen": the test expects an error but none is thrown. 
+
+Let me think about what code path could silently succeed...
+
+Oh! WAIT. I think I finally see it! What if `wenn` has only 2 arguments but the test passes a 4th argument? `wenn(1;2;3;4)` → `knoten.args.length === 4` → `!== 3` → throw. OK.
+
+What about `wenn(1;2)`? → `knoten.args.length === 2` → `!== 3` → throw. OK.
+
+Hmm.
+
+What about `min(1;2;3)`? → `knoten.args.length === 3` → `>= 1` → evaluate all → return min. OK.
+
+What about `max()`? → `knoten.args.length === 0` → `< 1` → throw. Position would be `knoten.pos` which is the position of `max`. But maybe the test expects the position of `)` (i.e., position 4). That's similar to the `min()` test but with `max`.
+
+But the first error message says "kein Fehler geworfen" — so for some unknown name test, NO error is thrown at all.
+
+I wonder... is there a case where a name like `min` is used as a variable (without parentheses) and happens to be defined in the `variablen` object passed? If `variablen = {min: 5}` and the formula is `min`, then it returns 5, no error. That's correct.
+
+But what if `variablen` isn't passed at all? `variablen || {}` → `{}`. So `min` would be unknown variable → error. OK.
+
+Hmm, what if the test is `berechne("min", {min: 5})` and expects no error? Then my code correctly returns 5. OK.
+
+OK I have one more idea. What if the test expects that certain function names like `min`, `max`, `runde`, `wenn` should NOT be usable as variable names even when they're in `variablen`? Like `berechne("min", {min: 5})` should throw "Unbekannte Variable"? That seems unlikely though.
+
+Let me try another approach: What if there's a parsing bug where certain sequences parse as valid expressions when they shouldn't?
+
+Like `berechne("1 = 2")` → `Vergleich`: `1` = `2` → returns `0`. OK.
+`berechne("1 <> 2")` → `1` <> `2` → returns `1`. OK.
+
+What about `berechne("foo")`? → `var foo`, `auswerten` → unknown variable → `FormelFehler`. OK.
+
+WAIT. Oh my god. I think I see it now. Let me look at the very end of `parsen`:
+
+```ts
+const ergebnis = Ausdruck();
+if (pos < tokens.length) {
+    throw new FormelFehler('Unerwartetes Zeichen: ' + (tokens[pos] as { wert?: string }).wert, tokens[pos].pos);
+}
+return ergebnis;
+```
+
+This should catch trailing tokens. But what if `Ausdruck()` already consumed everything and there are trailing tokens? Let me think about what `Ausdruck()` consumes...
+
+`Ausdruck()` → `Vergleich()` → `Additiv()` → `Multiplikativ()` → `Unary()` → `Potenz()` → `Atom()`.
+
+`Atom()` consumes one atom (number, variable, function call, or parenthesized expression). Then we return back up. Each level checks for its operator. If no operator matches, it returns the left side. So the whole chain returns after consuming one atom (plus possibly some operators).
+
+So for `foo bar`, `Atom()` consumes `foo` as a variable, returns back up through `Potenz()` → `Unary()` → `Multiplikativ()` (no `*` or `/`) → `Additiv()` (no `+` or `-`) → `Vergleich()` (no `<` etc.) → `Ausdruck()` returns. Then `pos` = 1, `tokens.length` = 2 → error. OK.
+
+For `foo(1) bar`, `Atom()` consumes `foo(1)` as function call. Then back up → `Ausdruck()` returns. `pos` = 3 (after `foo`, `(`, `1`, `)`), wait let me count...
+
+Actually the tokens for `foo(1) bar` would be: `[ident foo, lp, zahl 1, rp, ident bar]`.
+
+`Atom()`:
+- `kuck()` → `ident foo`
+- `pos++` → pos = 1
+- `kuck()` → `lp` → yes, call `Funktionsaufruf('foo', 0)`
+- `pos++` → pos = 2 (consume `(`)
+- `kuck()` → `zahl 1` → not `rp`, so `Ausdruck()` → `Atom()` → `pos++` → pos = 3
+- `kuck()` → `rp` → `erwarte('rp')` → `pos++` → pos = 4
+- return `{ art: 'aufruf', name: 'foo', args: [{art: 'zahl', wert: 1}], pos: 0 }`
+
+Back in `Atom()`, return the function call. pos = 4.
+
+Then in `Potenz()`: `kuck()` → `ident bar`, not `^` → return.
+`Unary()`: `kuck()` → `ident bar`, not `-` → return.
+`Multiplikativ()`: `kuck()` → `ident bar`, not `*`/`/` → return.
+`Additiv()`: `kuck()` → `ident bar`, not `+`/`-` → return.
+`Vergleich()`: `kuck()` → `ident bar`, not comparison → return.
+`Ausdruck()` returns.
+
+Then: `pos = 4`, `tokens.length = 5` → `pos < tokens.length` → throw `Unerwartetes Zeichen`. OK, this works.
+
+Hmm, I really can't find the bug. Let me just fix what I can and make one more attempt at understanding "unbekannte Namen".
+
+Actually... oh wait. Maybe the issue is simpler than I think. What if the test expects `berechne("foo")` to throw, but instead the code somehow doesn't throw? Could there be a runtime error like `ReferenceError` that isn't caught as `FormelFehler`?
+
+Let me trace through `berechne("foo")`:
+1. `lexieren("foo")` → `[{art: 'ident', wert: 'foo', pos: 0}]`
+2. `parsen([...], 3)`:
+   - `Ausdruck()` → `Vergleich()` → `Additiv()` → `Multiplikativ()` → `Unary()` → `Potenz()` → `Atom()`
+   - `kuck()` → `ident foo`
+   - `pos++` → pos = 1
+   - `kuck()` → `undefined` (no more tokens) → not `lp`
+   - return `{art: 'var', name: 'foo', pos: 0}`
+   - Back up: `Potenz()` → `kuck()` → `undefined`, not `^` → return
+   - `Unary()` → `kuck()` → `undefined`, not `-` → return  
+   - etc., all the way back
+3. `pos = 1`, `tokens.length = 1` → not `<` → OK
+4. Return AST: `{art: 'var', name: 'foo', pos: 0}`
+5. `auswerten({art: 'var', name: 'foo', pos: 0}, {})`:
+   - `case 'var'`: `'foo' in {}` → `false` → throw `FormelFehler('Unbekannte Variable: foo', 0)`
+
+This should work! `FormelFehler` IS thrown. Unless... there's a bug in the `case` statement?
+
+```ts
+case 'var':
+    if (knoten.name in variablen) return variablen[knoten.name];
+    throw new FormelFehler('Unbekannte Variable: ' + knoten.name, knoten.pos);
+```
+
+This looks correct. `knoten.name in variablen` checks if the property exists in the object. If not, throws.
+
+I'm starting to think maybe the issue isn't with the code logic but with TypeScript type checking or something. But since it runs in Node 26 without compilation, it should be fine.
+
+OK one LAST idea: What if the issue is that the `switch` statement has a fallthrough? Let me check:
+
+```ts
+switch (knoten.art) {
+    case 'zahl':
+      return knoten.wert;
+
+    case 'var':
+      if (knoten.name in variablen) return variablen[knoten.name];
+      throw new FormelFehler('Unbekannte Variable: ' + knoten.name, knoten.pos);
+    ...
+```
+
+`case 'zahl'` returns, so no fallthrough. `case 'var'` either returns or throws, so no fallthrough. `case 'unaer'` returns. `case 'bin'` returns or throws. `case 'aufruf'` returns or throws. No fallthrough issues.
+
+OK I genuinely give up on finding the first bug through reasoning alone. Let me think about what kind of fix would make a difference...
+
+Oh! WAIT. I just realized something. What if `variablen` is `undefined` and I pass `{}`? In `berechne`:
+
+```ts
+return auswerten(ast, variablen || {});
+```
+
+So `variablen` inside `auswerten` is always an object. `'foo' in {}` → `false`. OK.
+
+But what if `variablen` is explicitly passed as `{}`? Same thing. OK.
+
+What if `variablen` has a property `foo` with value `undefined`? Then `'foo' in variablen` → `true`, and `variablen['foo']` → `undefined`. That would return `undefined` instead of throwing. But that seems like a weird test case.
+
+What about prototype chain? `'toString' in {}` → `true`! Because `toString` is on the prototype! So `berechne("toString")` would return `Object.prototype.toString` (a function) instead of throwing an error!
+
+THAT MUST BE IT!!! 
+
+The test "unbekannte Namen" probably uses a name like `toString`, `constructor`, `valueOf`, or something similar that exists on `Object.prototype`. Using `in` checks the prototype chain. I need to use `Object.hasOwn()` or `Object.prototype.hasOwnProperty.call()` or check `variablen.hasOwnProperty(name)`.
+
+Or better: use `Object.create(null)` for the empty object... but I can't control what the caller passes. So I should use `Object.hasOwn(variablen, knoten.name)`.
+
+Actually wait, `Object.hasOwn` was added in ES2022. Node 26 should support it.
+
+Or even simpler: I can create an empty `Object.create(null)` when `variablen` is undefined:
+
+```ts
+function auswerten(knoten: Knoten, variablen: Record<string, number>): number {
+    ...
+    case 'var': {
+        if (Object.prototype.hasOwnProperty.call(variablen, knoten.name)) return variablen[knoten.name];
+        throw new FormelFehler(...);
+    }
+```
+
+Actually, the cleanest fix for the empty object case AND the caller-passed object case:
+
+```ts
+const v = variablen || Object.create(null);
+```
+
+But if the caller passes `{}`, prototype methods would still be accessible. So I should use `Object.hasOwn` regardless.
+
+Let me also check if there's a similar issue with function names. The `name.toLowerCase()` comparison against `'min'`, `'max'`, etc. doesn't have prototype chain issues because I'm using `===` string comparison, not property lookup. So that's fine.
+
+OK so here's my final understanding of both bugs:
+
+1. **Unbekannte Namen (prototype chain bug)**: Using `in` to check variable existence also finds prototype properties like `toString`, `constructor`, etc. Fix: Use `Object.hasOwn()` instead of `in`.
+
+2. **min() Position**: Error position is `knoten.pos` (position of `min` = 0) but should be position of `)` (position 4). Fix: Store the closing paren position and use it for "no arguments" error.
+
+Let me now rewrite the code.
+
+Actually, for the `min()` position fix, let me think about what `schliessKlammerPos` should be for `min ( )` (with spaces). The `)` is at position 6. But the error says "erwartet 4" for `min()`. So for `min()`: m(0)i(1)n(2)((3))(4). Position 4 is `)`. That's correct.
+
+For the implementation, I'll store `klammerPos` in the `aufruf` node, set to the position of the `)` token when we call `erwarte('rp')`.
+
+Actually, let me be more careful. I'll modify `erwarte` to return the consumed token and use its position. Or I'll just track it manually.
+
+Let me also handle the `max()` case similarly.
+
+Here's the plan:
+- In `Funktionsaufruf`, after calling `erwarte('rp')`, the position of the `)` token is stored as `rpPos`.
+- Add `rpPos` to the `aufruf` Knoten type.
+- In `auswerten`, use `knoten.rpPos` for the "no arguments" error.
+
+Let me rewrite the code now.
