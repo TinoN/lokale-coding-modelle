@@ -259,3 +259,7 @@ Ergebnisse landen in `qualitaet/ergebnis.jsonl`, die Antworten der Modelle in `q
 - Ein Rechner, wenige Läufe, jede Aufgabe einmal.
 - Die Aufgaben sind klein und in TypeScript; andere Sprachen und größere Codebasen können anders ausfallen.
 - Modell- und Werkzeugversionen ändern sich schnell; die Zahlen gelten für Dezember 2026.
+
+## Siehe auch
+
+- [MiniMax H3 lokal](https://tinon.github.io/minimax-h3-lokal/): Text zu Video mit Ton auf demselben Mac Studio, mit Rechenzeiten und Fallstricken ([Repo](https://github.com/TinoN/minimax-h3-lokal)).
