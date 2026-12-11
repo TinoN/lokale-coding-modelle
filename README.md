@@ -262,4 +262,4 @@ Ergebnisse landen in `qualitaet/ergebnis.jsonl`, die Antworten der Modelle in `q
 
 ## Siehe auch
 
-- [MiniMax H3 lokal](https://tinon.github.io/minimax-h3-lokal/): Text zu Video mit Ton auf demselben Mac Studio, mit Rechenzeiten und Fallstricken ([Repo](https://github.com/TinoN/minimax-h3-lokal)).
+- [MiniMax H3 lokal](https://tinon.github.io/minimax-h3-lokal/de.html): Text zu Video mit Ton auf demselben Mac Studio, mit Rechenzeiten und Fallstricken ([Repo](https://github.com/TinoN/minimax-h3-lokal)).
